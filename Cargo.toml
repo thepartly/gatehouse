@@ -33,7 +33,6 @@ tokio-test = "0.4"
 tokio-postgres = { version = "0.7", features = ["with-uuid-1"] }
 axum = "0.8"
 tower = "0.5"
-hyper = "1"
 actix-web = { version = "4", default-features = false, features = ["macros"] }
 criterion = { version = "0.8" }
 dashmap = "6"
