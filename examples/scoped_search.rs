@@ -31,7 +31,7 @@
 use async_trait::async_trait;
 use gatehouse::{
     BatchEvalCtx, EvalCtx, FactKey, FactLoadError, FactLoadResult, FactRegistry, GrantResult,
-    PermissionChecker, Policy, PolicyDomain,
+    PermissionChecker, Policy, PolicyBatchItem, PolicyDomain,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -174,9 +174,11 @@ impl Decision {
 ///
 /// A membership load failure is `Undecided`, which becomes an indeterminate
 /// result, so `try_filter` fails the request. `evaluate` checks the tenant
-/// before loading membership. `evaluate_batch` loads one membership key per
-/// project through a single `facts_by` call; without it, each project would
-/// be a separate source call.
+/// before loading membership, and so does `evaluate_batch`: it loads one
+/// membership key per in-tenant project through a single `facts_by` call;
+/// without it, each project would be a separate source call. A project of
+/// another tenant is never looked up, so an outage cannot make it
+/// indeterminate in a batch while it is denied when evaluated alone.
 struct ProjectMemberPolicy;
 
 impl ProjectMemberPolicy {
@@ -222,17 +224,44 @@ impl Policy<ProjectDomain> for ProjectMemberPolicy {
         &self,
         ctx: &BatchEvalCtx<'item, ProjectDomain>,
     ) -> Vec<GrantResult> {
-        let memberships = ctx
+        // A recorded load failure turns an abstention into an indeterminate
+        // result, so membership is loaded through a context holding only the
+        // in-tenant projects.
+        let in_tenant: Vec<PolicyBatchItem<'_, ProjectDomain>> = ctx
+            .items
+            .iter()
+            .filter(|item| Self::tenant_mismatch(ctx.subject, item.resource).is_none())
+            .map(|item| PolicyBatchItem {
+                resource: item.resource,
+            })
+            .collect();
+        let tenant_ctx = BatchEvalCtx::new(
+            ctx.session(),
+            ctx.subject,
+            ctx.action,
+            ctx.context,
+            &in_tenant,
+            ctx.policy_type.clone(),
+        );
+        let memberships = tenant_ctx
             .facts_by(|project| Self::membership_key(ctx.subject, project))
             .await;
+        let mut decided = tenant_ctx
+            .finish(
+                memberships
+                    .iter()
+                    .map(|membership| Self::membership_decision(membership).into_batch_result())
+                    .collect(),
+            )
+            .into_iter();
         ctx.items
             .iter()
-            .zip(&memberships)
-            .map(|(item, membership)| {
-                Self::tenant_mismatch(ctx.subject, item.resource)
-                    .unwrap_or_else(|| Self::membership_decision(membership))
-                    .into_batch_result()
-            })
+            .map(
+                |item| match Self::tenant_mismatch(ctx.subject, item.resource) {
+                    Some(decision) => decision.into_batch_result(),
+                    None => decided.next().expect("one result per in-tenant project"),
+                },
+            )
             .collect()
     }
 
@@ -433,6 +462,28 @@ async fn main() {
                 .map(|(project, _)| project.id)
                 .collect();
             println!("[outage]        request failed: {error}; unresolved projects {unresolved:?}");
+            assert_eq!(unresolved, vec![apollo.id, borealis.id]);
+        }
+        Ok(page) => panic!("an outage must not produce a page, got {:?}", ids(page)),
+    }
+
+    // (4) The same outage with the buggy scope. The other tenant's project is
+    // denied without a membership lookup, as it is when evaluated alone, so
+    // only the in-tenant projects are unresolved.
+    let outcome = authorize_page(
+        &checker,
+        &registry,
+        &alice,
+        store.scope_missing_tenant(&alice),
+    )
+    .await;
+    match &outcome {
+        Err(error) => {
+            let unresolved: Vec<ProjectId> = error
+                .indeterminate()
+                .map(|(project, _)| project.id)
+                .collect();
+            println!("[outage, buggy]  request failed; unresolved projects {unresolved:?}");
             assert_eq!(unresolved, vec![apollo.id, borealis.id]);
         }
         Ok(page) => panic!("an outage must not produce a page, got {:?}", ids(page)),
