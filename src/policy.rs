@@ -1,4 +1,3 @@
-use crate::gather::{BoxFuture, Gather, GatherItem};
 use crate::{
     EvaluationSession, FactKey, FactLoadError, FactLoadResult, FactOutcome, FactProvenance,
     GrantResult, PolicyEvalResult, PolicyResult, SecurityRuleMetadata, VetoResult,
@@ -196,8 +195,6 @@ pub struct EvalCtx<'a, D: PolicyDomain> {
     /// helpers take this uncontended lock even on the fact-free path, while
     /// the empty `Vec` itself performs no heap allocation.
     recorded: Mutex<Vec<FactProvenance>>,
-    /// Set when the item is part of a batch that combines fact loads.
-    gather: Option<GatherItem<'a>>,
 }
 
 impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
@@ -225,38 +222,6 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
             context,
             policy_type: policy_type.into(),
             recorded: Mutex::new(Vec::new()),
-            gather: None,
-        }
-    }
-
-    /// Creates the context for one item of a default `evaluate_batch`.
-    pub(crate) fn for_item(
-        batch: &'a BatchEvalCtx<'_, D>,
-        resource: &'a D::Resource,
-        gather: Option<GatherItem<'a>>,
-    ) -> Self {
-        Self {
-            gather,
-            ..Self::new(
-                batch.session,
-                batch.subject,
-                batch.action,
-                resource,
-                batch.context,
-                batch.policy_type.clone(),
-            )
-        }
-    }
-
-    /// Loads `keys` together with the other items' keys when the batch combines
-    /// loads. The caller then reads them from the session as usual.
-    async fn gather_keys<K: FactKey>(&self, keys: &[K]) {
-        if let Some(gather) = self.gather {
-            // A fact that needs no source call must resolve at once, as it does
-            // in a single check.
-            if !self.session.resolves_without_source(keys) {
-                gather.load(keys).await;
-            }
         }
     }
 
@@ -283,7 +248,6 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
         K: FactKey,
     {
         let rendered = key.render();
-        self.gather_keys(std::slice::from_ref(&key)).await;
         let result = self.session.get(key).await;
         self.record(FactProvenance::from_load_result(K::NAME, rendered, &result));
         result
@@ -295,7 +259,6 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
     where
         K: FactKey,
     {
-        self.gather_keys(keys).await;
         let results =
             normalize_fact_result_count::<K>(self.session.get_many(keys).await, keys.len());
         let mut recorded = self.recorded.lock().expect("recorded facts poisoned");
@@ -624,71 +587,100 @@ pub trait Policy<D: PolicyDomain>: Send + Sync {
 
     /// Evaluates access for a batch of resources.
     ///
-    /// The default implementation calls [`Self::evaluate`] for one item after
-    /// another, so a policy that loads a fact per item makes one source call
-    /// per item. Return `true` from [`Self::combines_fact_loads`] to combine
-    /// those calls, or override this method when the policy can decide a whole
-    /// batch more cheaply than item by item. Return one result per input item
-    /// in the same order.
+    /// The default implementation calls [`Self::preload_facts`] and then
+    /// evaluates one item after another. Override it when the policy can decide
+    /// a whole batch more cheaply than item by item. Return one result per
+    /// input item in the same order.
     async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<GrantResult> {
-        if self.combines_fact_loads() && ctx.items.len() > 1 {
-            let gather = Gather::default();
-            let items = ctx.items.iter().enumerate().map(|(index, item)| {
-                let item_ctx = EvalCtx::for_item(ctx, item.resource, Some(gather.item(index)));
-                Box::pin(async move {
-                    let result = self.evaluate(&item_ctx).await;
-                    item_ctx.finish(result)
-                }) as BoxFuture<'_, GrantResult>
-            });
-            return gather.drive(ctx.session(), items).await;
-        }
+        let preload = BatchEvalCtx::new(
+            ctx.session(),
+            ctx.subject,
+            ctx.action,
+            ctx.context,
+            ctx.items,
+            ctx.policy_type.clone(),
+        );
+        // Dropped without `finish`: `evaluate` records the facts it consults.
+        self.preload_facts(&preload).await;
         let mut results = Vec::with_capacity(ctx.items.len());
         for item in ctx.items {
-            let item_ctx = EvalCtx::for_item(ctx, item.resource, None);
+            let item_ctx = EvalCtx::new(
+                ctx.session(),
+                ctx.subject,
+                ctx.action,
+                item.resource,
+                ctx.context,
+                ctx.policy_type.clone(),
+            );
             let result = self.evaluate(&item_ctx).await;
             results.push(item_ctx.finish(result));
         }
         results
     }
 
-    /// Whether the default [`Self::evaluate_batch`] combines the items' fact
-    /// loads. Defaults to `false`.
+    /// Loads the facts a batch will need, before the default
+    /// [`Self::evaluate_batch`] evaluates its items. Does nothing by default.
     ///
-    /// When `true`, items are evaluated concurrently. Their
-    /// [`EvalCtx::fact`] and [`EvalCtx::facts`] requests are collected until
-    /// every started item waits on one, then sent to the
-    /// [`crate::FactSource`] as one deduplicated load per key type. A policy
-    /// that loads one fact per item then costs one load for the whole batch,
-    /// split only by [`crate::FactSource::max_batch_size`] and
-    /// [`crate::PermissionChecker::with_max_batch_size`].
+    /// Without this, a policy that loads a fact per item makes one source call
+    /// per item. Load the same keys as [`Self::evaluate`] here, and the whole
+    /// batch costs one call, split only by [`crate::FactSource::max_batch_size`]:
     ///
-    /// Return `true` when `evaluate` awaits its facts directly, as in
-    /// `ctx.fact(key).await`. Keep the default when `evaluate` does any of the
-    /// following around a fact load:
+    /// ```rust
+    /// # use async_trait::async_trait;
+    /// # use gatehouse::*;
+    /// # use std::borrow::Cow;
+    /// # struct Documents;
+    /// # struct Document { id: u64 }
+    /// # impl PolicyDomain for Documents {
+    /// #     type Subject = u64;
+    /// #     type Action = ();
+    /// #     type Resource = Document;
+    /// #     type Context = ();
+    /// # }
+    /// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    /// struct IsEditor { user: u64, document: u64 }
     ///
-    /// - **Holds a lock guard or pooled connection.** Suspended items can hold
-    ///   all of a resource that the source needs, and the batch then never
-    ///   completes.
-    /// - **Races it against a timeout or fallback.** The source is not polled
-    ///   until the other items have asked too, so the race can end differently
-    ///   than in a single check. A load is cancelled only when no item wants it
-    ///   any more, so a retry after a timeout can succeed where a single check
-    ///   would find the load cancelled.
-    /// - **Runs it in a task-local scope.** The source is polled outside
-    ///   `evaluate` and does not see the scope.
+    /// impl FactKey for IsEditor {
+    ///     type Value = bool;
+    ///     const NAME: &'static str = "is_editor";
+    /// }
     ///
-    /// Items can also overlap in other asynchronous work they do during or
-    /// after a fact load. An item that waits on anything else holds back new
-    /// items, so work before the first fact load still runs one item at a time.
-    /// Loads made through [`EvalCtx::session`] are not combined.
+    /// struct EditorPolicy;
     ///
-    /// When one item requests several facts at the same time, their order in the
-    /// trace follows completion, which other items can influence.
+    /// impl EditorPolicy {
+    ///     fn key(user: &u64, document: &Document) -> IsEditor {
+    ///         IsEditor { user: *user, document: document.id }
+    ///     }
+    /// }
     ///
-    /// A batch of one item is always evaluated directly.
-    fn combines_fact_loads(&self) -> bool {
-        false
-    }
+    /// #[async_trait]
+    /// impl Policy<Documents> for EditorPolicy {
+    ///     async fn evaluate(&self, ctx: &EvalCtx<'_, Documents>) -> GrantResult {
+    ///         match ctx.fact(Self::key(ctx.subject, ctx.resource)).await {
+    ///             FactLoadResult::Found(true) => ctx.grant("subject is an editor"),
+    ///             _ => ctx.not_applicable("subject is not an editor"),
+    ///         }
+    ///     }
+    ///
+    ///     async fn preload_facts<'item>(&self, ctx: &BatchEvalCtx<'item, Documents>) {
+    ///         ctx.facts_by(|document| Self::key(ctx.subject, document)).await;
+    ///     }
+    ///
+    ///     fn policy_type(&self) -> Cow<'static, str> {
+    ///         Cow::Borrowed("EditorPolicy")
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Preloading only fills the session cache. `evaluate` still decides every
+    /// item, and traces list only the facts it consults, so a key missing here
+    /// costs an extra source call and an unneeded key costs an unneeded load.
+    /// Failed loads are cached like any other, and `evaluate` sees them when it
+    /// asks for the key.
+    ///
+    /// Items are evaluated only after preloading finishes, so a timeout inside
+    /// `evaluate` does not cover it. Not called for single checks.
+    async fn preload_facts<'item>(&self, _ctx: &BatchEvalCtx<'item, D>) {}
 
     /// Policy name for debugging, trace trees, and telemetry fallbacks.
     fn policy_type(&self) -> Cow<'static, str>;
@@ -712,8 +704,8 @@ where
         (**self).evaluate_batch(ctx).await
     }
 
-    fn combines_fact_loads(&self) -> bool {
-        (**self).combines_fact_loads()
+    async fn preload_facts<'item>(&self, ctx: &BatchEvalCtx<'item, D>) {
+        (**self).preload_facts(ctx).await;
     }
 
     fn policy_type(&self) -> Cow<'static, str> {
@@ -738,8 +730,8 @@ where
         (**self).evaluate_batch(ctx).await
     }
 
-    fn combines_fact_loads(&self) -> bool {
-        (**self).combines_fact_loads()
+    async fn preload_facts<'item>(&self, ctx: &BatchEvalCtx<'item, D>) {
+        (**self).preload_facts(ctx).await;
     }
 
     fn policy_type(&self) -> Cow<'static, str> {

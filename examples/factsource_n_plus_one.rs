@@ -336,10 +336,10 @@ impl FactSource<InvoiceVisibility> for InvoiceVisibilitySource {
 struct BatchInvoicePolicy;
 
 impl BatchInvoicePolicy {
-    fn result(fact: FactLoadResult<bool>) -> GrantResult {
-        match fact {
-            FactLoadResult::Found(true) => GrantResult::granted("BatchInvoicePolicy", None),
-            _ => GrantResult::not_applicable("BatchInvoicePolicy", "invoice not visible"),
+    fn key(supplier: &Supplier, invoice: &Invoice) -> InvoiceVisibility {
+        InvoiceVisibility {
+            supplier_org: supplier.org_id,
+            invoice_id: invoice.id,
         }
     }
 }
@@ -347,27 +347,20 @@ impl BatchInvoicePolicy {
 #[async_trait]
 impl Policy<SupplierInvoiceDomain> for BatchInvoicePolicy {
     async fn evaluate(&self, ctx: &EvalCtx<'_, SupplierInvoiceDomain>) -> GrantResult {
-        Self::result(
-            ctx.fact(InvoiceVisibility {
-                supplier_org: ctx.subject.org_id,
-                invoice_id: ctx.resource.id,
-            })
-            .await,
-        )
+        match ctx.fact(Self::key(ctx.subject, ctx.resource)).await {
+            FactLoadResult::Found(true) => ctx.grant("invoice visible"),
+            _ => ctx.not_applicable("invoice not visible"),
+        }
     }
 
-    async fn evaluate_batch<'item>(
+    // Every invoice needs a different key, so the session cache alone cannot
+    // save any calls. Loading all keys up front makes it one call per list.
+    async fn preload_facts<'item>(
         &self,
         ctx: &gatehouse::BatchEvalCtx<'item, SupplierInvoiceDomain>,
-    ) -> Vec<GrantResult> {
-        ctx.facts_by(|invoice| InvoiceVisibility {
-            supplier_org: ctx.subject.org_id,
-            invoice_id: invoice.id,
-        })
-        .await
-        .into_iter()
-        .map(Self::result)
-        .collect()
+    ) {
+        ctx.facts_by(|invoice| Self::key(ctx.subject, invoice))
+            .await;
     }
 
     fn policy_type(&self) -> Cow<'static, str> {

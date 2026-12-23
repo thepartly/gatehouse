@@ -4,15 +4,10 @@
 
 ### Added
 
-- `Policy::combines_fact_loads` and `VetoPolicy::combines_fact_loads`. A policy
-  that implements only `evaluate` can return `true` to have the default
-  `evaluate_batch` run its items concurrently and combine their `ctx.fact` and
-  `ctx.facts` loads. Each time every started item waits on a fact, the keys go
-  to the source as one deduplicated load per key type, split only by
-  `FactSource::max_batch_size`. The default is `false`, which evaluates items
-  one after another as before. The method's documentation lists the policies
-  that should keep the default, such as those that hold a pooled connection
-  across a fact load or race a fact against a timeout.
+- `Policy::preload_facts` and `VetoPolicy::preload_facts`. The default
+  `evaluate_batch` calls it before evaluating the items one after another. A
+  custom policy can load the batch's facts there in one source call instead of
+  one per item, without overriding `evaluate_batch`. It does nothing by default.
 
 ## [0.6.0] - 2026-10-30
 

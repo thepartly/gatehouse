@@ -1,4 +1,3 @@
-use crate::gather::{BoxFuture, Gather};
 use crate::{
     BatchEvalCtx, CombineOp, Decision, EvalCtx, FactProvenance, PolicyDomain, PolicyEvalResult,
     SecurityRuleMetadata,
@@ -279,34 +278,38 @@ pub trait VetoPolicy<D: PolicyDomain>: Send + Sync {
     async fn evaluate(&self, ctx: &EvalCtx<'_, D>) -> VetoResult;
     /// Returns one result per input, in the same order.
     ///
-    /// The default implementation evaluates one item after another unless
-    /// [`Self::combines_fact_loads`] returns `true`.
+    /// The default implementation calls [`Self::preload_facts`] and then
+    /// evaluates one item after another.
     async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<VetoResult> {
-        if self.combines_fact_loads() && ctx.items.len() > 1 {
-            let gather = Gather::default();
-            let items = ctx.items.iter().enumerate().map(|(index, item)| {
-                let item_ctx = EvalCtx::for_item(ctx, item.resource, Some(gather.item(index)));
-                Box::pin(async move {
-                    let result = self.evaluate(&item_ctx).await;
-                    item_ctx.finish(result)
-                }) as BoxFuture<'_, VetoResult>
-            });
-            return gather.drive(ctx.session(), items).await;
-        }
+        let preload = BatchEvalCtx::new(
+            ctx.session(),
+            ctx.subject,
+            ctx.action,
+            ctx.context,
+            ctx.items,
+            ctx.policy_type.clone(),
+        );
+        // Dropped without `finish`: `evaluate` records the facts it consults.
+        self.preload_facts(&preload).await;
         let mut results = Vec::with_capacity(ctx.items.len());
         for item in ctx.items {
-            let item_ctx = EvalCtx::for_item(ctx, item.resource, None);
-            let result = self.evaluate(&item_ctx).await;
-            results.push(item_ctx.finish(result));
+            let inner = EvalCtx::new(
+                ctx.session(),
+                ctx.subject,
+                ctx.action,
+                item.resource,
+                ctx.context,
+                ctx.policy_type.clone(),
+            );
+            let result = self.evaluate(&inner).await;
+            results.push(inner.finish(result));
         }
         results
     }
-    /// Whether the default [`Self::evaluate_batch`] combines the items' fact
-    /// loads. Defaults to `false`. See [`crate::Policy::combines_fact_loads`]
-    /// for when `true` is safe.
-    fn combines_fact_loads(&self) -> bool {
-        false
-    }
+    /// Loads the facts a batch will need, before the default
+    /// [`Self::evaluate_batch`] evaluates its items. Does nothing by default.
+    /// See [`crate::Policy::preload_facts`].
+    async fn preload_facts<'item>(&self, _ctx: &BatchEvalCtx<'item, D>) {}
     /// Name for audit trees and telemetry.
     fn policy_type(&self) -> Cow<'static, str>;
     /// Security-rule metadata.
@@ -324,8 +327,8 @@ macro_rules! forward_veto {
             async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<VetoResult> {
                 (**self).evaluate_batch(ctx).await
             }
-            fn combines_fact_loads(&self) -> bool {
-                (**self).combines_fact_loads()
+            async fn preload_facts<'item>(&self, ctx: &BatchEvalCtx<'item, D>) {
+                (**self).preload_facts(ctx).await;
             }
             fn policy_type(&self) -> Cow<'static, str> {
                 (**self).policy_type()

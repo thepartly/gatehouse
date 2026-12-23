@@ -127,7 +127,7 @@ Keep backend diagnostics in logs and internal traces, not in response bodies. `A
 
 ### Request-scoped facts
 
-Backend-loaded data such as relationships belongs in facts, not in `Context`. A policy asks for a fact with `ctx.fact(key).await`, which returns `FactLoadResult::Found`, `Missing` or `Error`. An `EvaluationSession` serves the request: it deduplicates keys, caches results, joins concurrent loads of the same key, and hands unique keys to your `FactSource::load_many` in batches. Built-in policies use this to evaluate a list of 100 items with one backend query rather than 100. [Custom policies](#custom-policies) opt in.
+Backend-loaded data such as relationships belongs in facts, not in `Context`. A policy asks for a fact with `ctx.fact(key).await`, which returns `FactLoadResult::Found`, `Missing` or `Error`. An `EvaluationSession` serves the request: it deduplicates keys, caches results, joins concurrent loads of the same key, and hands unique keys to your `FactSource::load_many` in batches. Built-in policies use this to evaluate a list of 100 items with one backend query rather than 100. [Custom policies](#custom-policies) can do the same by preloading.
 
 ```mermaid
 flowchart LR
@@ -218,17 +218,7 @@ Predicates combine with AND, including repeated calls on the same axis, so an ex
 
 ### Custom policies
 
-Implement `Policy` for asynchronous grants, or `VetoPolicy` for asynchronous vetoes. Both support security-rule metadata.
-
-By default, a list is evaluated one item after another, so a policy that loads a fact per item makes one source call per item. To combine those loads, return `true` from `combines_fact_loads`:
-
-```rust,ignore
-fn combines_fact_loads(&self) -> bool {
-    true
-}
-```
-
-Items then run concurrently, and the facts they wait on go to the source in one deduplicated load per key type. This suits a policy that awaits its facts directly. Keep the default if `evaluate` holds a lock or pooled connection across a fact load, races a fact against a timeout or fallback, or sets a task-local that the source reads. Override `evaluate_batch` when a policy can decide a whole batch more cheaply than item by item.
+Implement `Policy` for asynchronous grants, or `VetoPolicy` for asynchronous vetoes. Both support custom batching and security-rule metadata.
 
 ```rust,ignore
 struct OwnerPolicy;
@@ -248,6 +238,16 @@ impl Policy<Documents> for OwnerPolicy {
     }
 }
 ```
+
+A list is evaluated one item after another, so a policy that loads a fact per item makes one source call per item. To load them all in one call, preload the same keys that `evaluate` asks for:
+
+```rust,ignore
+async fn preload_facts<'item>(&self, ctx: &BatchEvalCtx<'item, Documents>) {
+    ctx.facts_by(|document| Self::key(ctx.subject, document)).await;
+}
+```
+
+Preloading only fills the session cache, so it affects the number of source calls and `evaluate` still decides every item. Override `evaluate_batch` when a policy can decide a whole batch more cheaply than item by item.
 
 When calling a policy directly rather than through a checker, pass its result through `ctx.finish(result)` to attach recorded facts.
 
