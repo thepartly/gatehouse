@@ -11,12 +11,14 @@ use crate::{
 use async_trait::async_trait;
 use std::any::Any;
 use std::borrow::{Borrow, Cow};
+#[cfg(feature = "tracing")]
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::SystemTime;
 #[cfg(feature = "tracing")]
-use tracing::{level_filters::LevelFilter, Instrument};
+use tracing::Instrument;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Phase {
@@ -1079,15 +1081,10 @@ pub(crate) fn emit_policy_event(
     phase: Phase,
     parent: Option<&str>,
 ) {
-    // Skips building the metadata when no subscriber wants any trace event.
-    // Finer filtering is left to the event below: a subscriber may decide on
-    // its fields, which an `enabled!` probe does not carry.
-    if LevelFilter::current() != LevelFilter::TRACE {
-        return;
-    }
-    let (policy_type, metadata) = identity();
-    let policy_type = policy_type.as_ref();
-    let reason = result.reason();
+    // The event decides whether it is enabled, not a check up here: a subscriber
+    // may filter on its fields, and with tracing's `log` feature it can reach a
+    // logger when there is no subscriber at all.
+    let identity = LazyCell::new(identity);
     let event_outcome = match result.decision() {
         Decision::Grant => "success",
         Decision::Indeterminate => "unknown",
@@ -1095,12 +1092,12 @@ pub(crate) fn emit_policy_event(
     };
     let effect = phase_effect(phase);
     tracing::trace!(target: "gatehouse::security", {
-        security_rule.name = metadata.name().unwrap_or(policy_type),
-        security_rule.category = metadata.category().unwrap_or(DEFAULT_SECURITY_RULE_CATEGORY),
-        security_rule.description = metadata.description(), security_rule.reference = metadata.reference(),
-        security_rule.ruleset.name = metadata.ruleset_name().unwrap_or(PERMISSION_CHECKER_POLICY_TYPE),
-        security_rule.uuid = metadata.uuid(), security_rule.version = metadata.version(), security_rule.license = metadata.license(),
-        event.outcome = event_outcome, policy.type = policy_type, policy.parent = parent, policy.effect = effect, policy.result.reason = reason.as_deref(),
+        security_rule.name = identity.1.name().unwrap_or(&identity.0),
+        security_rule.category = identity.1.category().unwrap_or(DEFAULT_SECURITY_RULE_CATEGORY),
+        security_rule.description = identity.1.description(), security_rule.reference = identity.1.reference(),
+        security_rule.ruleset.name = identity.1.ruleset_name().unwrap_or(PERMISSION_CHECKER_POLICY_TYPE),
+        security_rule.uuid = identity.1.uuid(), security_rule.version = identity.1.version(), security_rule.license = identity.1.license(),
+        event.outcome = event_outcome, policy.type = identity.0.as_ref(), policy.parent = parent, policy.effect = effect, policy.result.reason = result.reason_str(),
         }, "Security rule evaluated");
 }
 

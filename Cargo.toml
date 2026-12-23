@@ -40,6 +40,9 @@ proptest = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["serde", "v4"] }
+# `log` lets tests/log_bridge.rs receive events through a plain logger.
+log = "0.4"
+tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 # Loom is a permutation-testing model checker for concurrent Rust. Pulled in

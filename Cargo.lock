@@ -773,6 +773,7 @@ dependencies = [
  "criterion",
  "dashmap",
  "futures-channel",
+ "log",
  "loom",
  "proptest",
  "serde",
