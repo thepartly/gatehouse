@@ -550,12 +550,21 @@ impl EvaluationSession {
         state.results_from_cache(keys)
     }
 
-    /// Whether [`Self::get_many`] would answer `keys` without a source call.
-    pub(crate) fn all_cached<K: FactKey>(&self, keys: &[K]) -> bool {
+    /// Whether [`Self::get_many`] would answer `keys` without a source call,
+    /// from the cache or because no source is registered.
+    pub(crate) fn resolves_without_source<K: FactKey>(&self, keys: &[K]) -> bool {
         if self.inner.shared_empty {
             return true;
         }
         let state = self.state::<K>();
+        let unregistered = state
+            .source
+            .lock()
+            .expect("fact source mutex should not be poisoned")
+            .is_none();
+        if unregistered {
+            return true;
+        }
         keys.iter().all(|key| {
             state.stripes[state.stripe_index(key)]
                 .lock()

@@ -279,19 +279,33 @@ pub trait VetoPolicy<D: PolicyDomain>: Send + Sync {
     async fn evaluate(&self, ctx: &EvalCtx<'_, D>) -> VetoResult;
     /// Returns one result per input, in the same order.
     ///
-    /// The default implementation evaluates each item and combines their fact
-    /// loads. See [`crate::Policy::evaluate_batch`] for what that requires of
-    /// [`Self::evaluate`].
+    /// The default implementation evaluates one item after another unless
+    /// [`Self::combines_fact_loads`] returns `true`.
     async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<VetoResult> {
-        let gather = Gather::new();
-        let items = ctx.items.iter().map(|item| {
-            let item_ctx = EvalCtx::for_batch_item(ctx, item.resource, &gather);
-            Box::pin(async move {
-                let result = self.evaluate(&item_ctx).await;
-                item_ctx.finish(result)
-            }) as BoxFuture<'_, VetoResult>
-        });
-        gather.drive(ctx.session(), items).await
+        if self.combines_fact_loads() && ctx.items.len() > 1 {
+            let gather = Gather::default();
+            let items = ctx.items.iter().enumerate().map(|(index, item)| {
+                let item_ctx = EvalCtx::for_item(ctx, item.resource, Some(gather.item(index)));
+                Box::pin(async move {
+                    let result = self.evaluate(&item_ctx).await;
+                    item_ctx.finish(result)
+                }) as BoxFuture<'_, VetoResult>
+            });
+            return gather.drive(ctx.session(), items).await;
+        }
+        let mut results = Vec::with_capacity(ctx.items.len());
+        for item in ctx.items {
+            let item_ctx = EvalCtx::for_item(ctx, item.resource, None);
+            let result = self.evaluate(&item_ctx).await;
+            results.push(item_ctx.finish(result));
+        }
+        results
+    }
+    /// Whether the default [`Self::evaluate_batch`] combines the items' fact
+    /// loads. Defaults to `false`. See [`crate::Policy::combines_fact_loads`]
+    /// for when `true` is safe.
+    fn combines_fact_loads(&self) -> bool {
+        false
     }
     /// Name for audit trees and telemetry.
     fn policy_type(&self) -> Cow<'static, str>;
@@ -309,6 +323,9 @@ macro_rules! forward_veto {
             }
             async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<VetoResult> {
                 (**self).evaluate_batch(ctx).await
+            }
+            fn combines_fact_loads(&self) -> bool {
+                (**self).combines_fact_loads()
             }
             fn policy_type(&self) -> Cow<'static, str> {
                 (**self).policy_type()

@@ -1,320 +1,411 @@
-//! Drives the items of a default `evaluate_batch` and combines their fact loads.
+//! Evaluates the items of a batch concurrently and combines their fact loads,
+//! for policies that opt in with `combines_fact_loads`.
 //!
-//! Each item is an independent future. An item that asks for an uncached fact
-//! adds its keys to the current round and suspends. Once no further item can
-//! start, the round's keys are loaded through the session, which deduplicates
-//! and caches them, and the suspended items resume and read the cache.
+//! Each item is an independent future. An item that asks for an unresolved fact
+//! files a request and suspends. Once every started item waits on a fact and no
+//! more items can start, the requests are dispatched as one load per key type.
+//! Loads go through the session, which deduplicates and caches the keys, and
+//! the requesting items resume and read the cache.
+//!
+//! A load belongs to the requests it serves. Dropping the last of them drops
+//! the load, so a policy that abandons a fact cancels it as it would outside a
+//! batch.
 //!
 //! No executor is involved: the caller's task polls everything, so this works
 //! on any async runtime.
 
 use crate::{EvaluationSession, FactKey};
 use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashSet};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
-use std::sync::atomic::{fence, AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Keys of one type requested during a round.
-trait KeyBatch: Any + Send {
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-    fn load(self: Box<Self>, session: &EvaluationSession) -> BoxFuture<'_, ()>;
+type Keys = Box<dyn Any + Send>;
+type Loader = fn(EvaluationSession, Vec<Keys>) -> BoxFuture<'static, ()>;
+
+fn load_keys<K: FactKey>(
+    session: EvaluationSession,
+    requested: Vec<Keys>,
+) -> BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let mut seen = HashSet::new();
+        let mut unique = Vec::new();
+        for keys in &requested {
+            let keys = keys
+                .downcast_ref::<Vec<K>>()
+                .expect("requests are grouped by key type");
+            unique.extend(keys.iter().filter(|key| seen.insert(*key)).cloned());
+        }
+        drop(seen);
+        drop(requested);
+        session.get_many(&unique).await;
+    })
 }
 
-impl<K: FactKey> KeyBatch for Vec<K> {
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-    fn load(self: Box<Self>, session: &EvaluationSession) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            session.get_many(&self).await;
-        })
+struct Request {
+    item: usize,
+    waker: Waker,
+    /// The load serving this request, once dispatched.
+    load: Option<u64>,
+}
+
+/// The keys of a request that waits for the next dispatch.
+struct Undispatched {
+    request: u64,
+    key_type: TypeId,
+    keys: Keys,
+    loader: Loader,
+}
+
+struct Load {
+    id: u64,
+    /// Requests that still want the result.
+    consumers: usize,
+    /// Taken while the load is being polled.
+    future: Option<BoxFuture<'static, ()>>,
+}
+
+#[derive(Default)]
+struct Requests {
+    next_id: u64,
+    /// Unfinished requests, in the order they were made.
+    pending: BTreeMap<u64, Request>,
+    /// Requests made since the last dispatch, including ones withdrawn since,
+    /// which are no longer in `pending`.
+    undispatched: Vec<Undispatched>,
+    /// The number of unfinished requests of each started item.
+    per_item: Vec<usize>,
+    loads: Vec<Load>,
+}
+
+impl Requests {
+    fn next_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
     }
 }
 
 #[derive(Default)]
-struct Rounds {
-    /// Requested keys by type, in first-request order.
-    requested: Vec<(TypeId, Box<dyn KeyBatch>)>,
-    /// The round new requests join.
-    current: u64,
-    /// Every round before this one has been loaded.
-    loaded: u64,
+pub(crate) struct Gather {
+    requests: Mutex<Requests>,
 }
 
-pub(crate) struct Gather {
-    rounds: Mutex<Rounds>,
+/// Identifies one item of a gathered batch to its evaluation context.
+#[derive(Clone, Copy)]
+pub(crate) struct GatherItem<'a> {
+    gather: &'a Gather,
+    index: usize,
+}
+
+impl GatherItem<'_> {
+    /// Adds `keys` to the next load of their type and waits until it is done.
+    pub(crate) async fn load<K: FactKey>(self, keys: &[K]) {
+        // Cloned before locking, because `Clone` is caller code.
+        let mut keys = Some(keys.to_vec());
+        let mut request: Option<RequestGuard<'_>> = None;
+        poll_fn(|cx| {
+            if let Some(request) = &request {
+                return self.gather.poll_request(request.id, cx.waker());
+            }
+            let keys = keys.take().expect("a request is filed once");
+            request = Some(self.gather.file(self.index, keys, cx.waker().clone()));
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+/// Withdraws a request when the policy stops waiting for it.
+struct RequestGuard<'a> {
+    gather: &'a Gather,
+    id: u64,
+}
+
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        // Dropped after the lock is released: a load's future is caller code,
+        // and cancelling it wakes other waiters of the same keys.
+        let _withdrawn = self.gather.withdraw(self.id);
+    }
 }
 
 impl Gather {
-    pub(crate) fn new() -> Self {
-        Self {
-            rounds: Mutex::new(Rounds::default()),
+    fn requests(&self) -> MutexGuard<'_, Requests> {
+        self.requests.lock().expect("fact requests poisoned")
+    }
+
+    pub(crate) fn item(&self, index: usize) -> GatherItem<'_> {
+        GatherItem {
+            gather: self,
+            index,
         }
     }
 
-    fn rounds(&self) -> std::sync::MutexGuard<'_, Rounds> {
-        self.rounds.lock().expect("fact rounds poisoned")
+    fn file<K: FactKey>(&self, item: usize, keys: Vec<K>, waker: Waker) -> RequestGuard<'_> {
+        let mut requests = self.requests();
+        let id = requests.next_id();
+        requests.per_item[item] += 1;
+        let load = None;
+        requests.pending.insert(id, Request { item, waker, load });
+        requests.undispatched.push(Undispatched {
+            request: id,
+            key_type: TypeId::of::<K>(),
+            keys: Box::new(keys),
+            loader: load_keys::<K>,
+        });
+        RequestGuard { gather: self, id }
     }
 
-    /// Adds `keys` to the current round and waits until it has been loaded.
-    ///
-    /// The returned future never registers a waker: [`Self::drive`] polls
-    /// suspended items itself when a round completes.
-    pub(crate) async fn request<K: FactKey>(&self, keys: &[K]) {
-        // Cloned before locking, because `Clone` is caller code.
-        let keys = keys.to_vec();
-        let round = {
-            let mut rounds = self.rounds();
-            let type_id = TypeId::of::<K>();
-            let batch = rounds.requested.iter_mut().find(|(id, _)| *id == type_id);
-            match batch {
-                Some((_, batch)) => batch
-                    .as_any_mut()
-                    .downcast_mut::<Vec<K>>()
-                    .expect("key batch type should match its id")
-                    .extend(keys),
-                None => rounds.requested.push((type_id, Box::new(keys))),
+    /// Ready once the request's load is done, which removes the request.
+    fn poll_request(&self, id: u64, waker: &Waker) -> Poll<()> {
+        match self.requests().pending.get_mut(&id) {
+            Some(request) => {
+                request.waker.clone_from(waker);
+                Poll::Pending
             }
-            rounds.current
+            None => Poll::Ready(()),
+        }
+    }
+
+    /// Removes a request, returning what it leaves for the caller to drop.
+    fn withdraw(&self, id: u64) -> (Option<Request>, Option<Load>) {
+        let mut requests = self.requests();
+        let Some(request) = requests.pending.remove(&id) else {
+            return (None, None);
         };
-        poll_fn(|_| {
-            if self.rounds().loaded > round {
+        requests.per_item[request.item] -= 1;
+        let mut abandoned = None;
+        if let Some(load_id) = request.load {
+            let position = requests.loads.iter().position(|load| load.id == load_id);
+            if let Some(position) = position {
+                requests.loads[position].consumers -= 1;
+                if requests.loads[position].consumers == 0 {
+                    abandoned = Some(requests.loads.remove(position));
+                }
+            }
+        }
+        (Some(request), abandoned)
+    }
+
+    /// Turns the undispatched requests into one load per key type.
+    fn dispatch(&self, session: &EvaluationSession) {
+        let mut requests = self.requests();
+        let mut groups: Vec<(TypeId, Loader, u64, Vec<Keys>)> = Vec::new();
+        for wanted in std::mem::take(&mut requests.undispatched) {
+            if !requests.pending.contains_key(&wanted.request) {
+                continue;
+            }
+            let position = groups.iter().position(|(id, ..)| *id == wanted.key_type);
+            let group = position.unwrap_or_else(|| {
+                let load_id = requests.next_id();
+                groups.push((wanted.key_type, wanted.loader, load_id, Vec::new()));
+                groups.len() - 1
+            });
+            let (_, _, load_id, keys) = &mut groups[group];
+            keys.push(wanted.keys);
+            if let Some(request) = requests.pending.get_mut(&wanted.request) {
+                request.load = Some(*load_id);
+            }
+        }
+        for (_, loader, id, keys) in groups {
+            requests.loads.push(Load {
+                id,
+                consumers: keys.len(),
+                future: Some(loader(session.clone(), keys)),
+            });
+        }
+    }
+
+    /// Polls every load. Finishing one wakes the items it served.
+    fn poll_loads(&self, cx: &mut Context<'_>) {
+        let polling: Vec<_> = self
+            .requests()
+            .loads
+            .iter_mut()
+            .filter_map(|load| Some((load.id, load.future.take()?)))
+            .collect();
+        for (id, mut future) in polling {
+            // Polled without the lock, because a source is caller code.
+            let done = future.as_mut().poll(cx).is_ready();
+            let mut requests = self.requests();
+            if done {
+                let woken = requests.finish(id);
+                drop(requests);
+                woken.into_iter().for_each(Waker::wake);
+            } else if let Some(load) = requests.loads.iter_mut().find(|load| load.id == id) {
+                load.future = Some(future);
+            }
+        }
+    }
+
+    /// Runs every item to completion and returns the results in item order.
+    ///
+    /// `start` creates the future of the item at an index.
+    pub(crate) async fn drive<'f, R>(
+        &self,
+        session: &EvaluationSession,
+        items: impl ExactSizeIterator<Item = BoxFuture<'f, R>>,
+    ) -> Vec<R> {
+        self.requests().per_item = vec![0; items.len()];
+        let mut results: Vec<Option<R>> = Vec::new();
+        results.resize_with(items.len(), || None);
+        let woken = Arc::new(Woken::default());
+        let mut unstarted = items.enumerate().fuse();
+        let mut started: Vec<Started<'f, R>> = Vec::with_capacity(results.len());
+        let mut running = 0;
+        // Running items that wait on something other than a fact.
+        let mut waiting_elsewhere = 0;
+
+        poll_fn(|cx| {
+            woken.set_batch(cx.waker());
+            loop {
+                for index in woken.take() {
+                    let item = &mut started[index];
+                    let Some(future) = &mut item.future else {
+                        continue;
+                    };
+                    item.signal.queued.store(false, Ordering::Release);
+                    let poll = future.as_mut().poll(&mut Context::from_waker(&item.waker));
+                    let was_elsewhere = item.waits_elsewhere;
+                    item.waits_elsewhere = false;
+                    if let Poll::Ready(result) = poll {
+                        results[index] = Some(result);
+                        item.future = None;
+                        running -= 1;
+                    } else {
+                        item.waits_elsewhere = self.requests().per_item[index] == 0;
+                    }
+                    waiting_elsewhere -= usize::from(was_elsewhere);
+                    waiting_elsewhere += usize::from(item.waits_elsewhere);
+                }
+
+                // An item that waits on anything but a fact holds back new
+                // items, so a policy that does its own I/O before asking for a
+                // fact is not fanned out.
+                if waiting_elsewhere == 0 {
+                    if let Some((index, future)) = unstarted.next() {
+                        started.push(Started::new(index, future, &woken));
+                        running += 1;
+                        continue;
+                    }
+                }
+
+                break;
+            }
+            self.dispatch(session);
+            // Items woken by a finished load also wake the batch, so they are
+            // polled on its next turn.
+            self.poll_loads(cx);
+            if running == 0 {
                 Poll::Ready(())
             } else {
                 Poll::Pending
             }
         })
         .await;
-    }
 
-    /// Closes the current round, returning a future that loads its keys.
-    fn close_round<'s>(&self, session: &'s EvaluationSession) -> Option<BoxFuture<'s, ()>> {
-        let requested = {
-            let mut rounds = self.rounds();
-            if rounds.requested.is_empty() {
-                return None;
-            }
-            rounds.current += 1;
-            std::mem::take(&mut rounds.requested)
-        };
-        Some(Box::pin(async move {
-            for (_, batch) in requested {
-                batch.load(session).await;
-            }
-        }))
-    }
-
-    /// Marks the closed round as loaded. Requests made while it was loading
-    /// belong to the current round, which is still open.
-    fn finish_round(&self) {
-        let mut rounds = self.rounds();
-        rounds.loaded = rounds.current;
-    }
-
-    /// Runs every item to completion and returns the results in item order.
-    pub(crate) async fn drive<'f, R>(
-        &self,
-        session: &EvaluationSession,
-        unstarted: impl Iterator<Item = BoxFuture<'f, R>>,
-    ) -> Vec<R> {
-        let mut items = Items::with_capacity(unstarted.size_hint().0);
-        let mut unstarted = unstarted.fuse();
-        let mut load: Option<BoxFuture<'_, ()>> = None;
-
-        poll_fn(|cx| {
-            items.signals.set_parent(cx.waker());
-            items.poll_suspended(ItemSignal::take_woken);
-
-            loop {
-                // An item waiting on anything but a fact holds back new items,
-                // so policies that do their own I/O are not fanned out.
-                while items.waiting_elsewhere == 0 {
-                    let Some(future) = unstarted.next() else {
-                        break;
-                    };
-                    items.start(future);
-                }
-
-                if load.is_none() {
-                    load = self.close_round(session);
-                }
-                let Some(loading) = load.as_mut() else {
-                    return if items.suspended.is_empty() {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    };
-                };
-                if loading.as_mut().poll(cx).is_pending() {
-                    return Poll::Pending;
-                }
-                load = None;
-                self.finish_round();
-                items.poll_suspended(|_| true);
-            }
-        })
-        .await;
-
-        items
-            .results
+        results
             .into_iter()
             .map(|result| result.expect("every item completed"))
             .collect()
     }
 }
 
-struct Suspended<'f, R> {
-    index: usize,
-    future: BoxFuture<'f, R>,
-    /// The signal this item may still wake, if it waits on anything besides a
-    /// fact round.
-    signal: Option<ItemSignal>,
+impl Requests {
+    /// Removes a finished load and its requests, returning their wakers.
+    fn finish(&mut self, load_id: u64) -> Vec<Waker> {
+        self.loads.retain(|load| load.id != load_id);
+        let served: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, request)| request.load == Some(load_id))
+            .map(|(id, _)| *id)
+            .collect();
+        served
+            .into_iter()
+            .filter_map(|id| self.pending.remove(&id))
+            .map(|request| {
+                self.per_item[request.item] -= 1;
+                request.waker
+            })
+            .collect()
+    }
 }
 
-struct Items<'f, R> {
-    results: Vec<Option<R>>,
-    suspended: Vec<Suspended<'f, R>>,
-    /// Suspended items that hold a signal.
-    waiting_elsewhere: usize,
-    signals: Signals,
+struct Started<'f, R> {
+    /// `None` once the item is done.
+    future: Option<BoxFuture<'f, R>>,
+    waits_elsewhere: bool,
+    signal: Arc<Signal>,
+    waker: Waker,
 }
 
-impl<'f, R> Items<'f, R> {
-    fn with_capacity(capacity: usize) -> Self {
+impl<'f, R> Started<'f, R> {
+    /// Creates an item that is due its first poll.
+    fn new(index: usize, future: BoxFuture<'f, R>, woken: &Arc<Woken>) -> Self {
+        let signal = Arc::new(Signal {
+            index,
+            queued: AtomicBool::new(true),
+            woken: Arc::clone(woken),
+        });
+        woken.items().push(index);
         Self {
-            results: Vec::with_capacity(capacity),
-            suspended: Vec::new(),
-            waiting_elsewhere: 0,
-            signals: Signals::default(),
+            future: Some(future),
+            waits_elsewhere: false,
+            waker: Waker::from(Arc::clone(&signal)),
+            signal,
         }
     }
+}
 
-    fn start(&mut self, future: BoxFuture<'f, R>) {
-        let mut item = Suspended {
-            index: self.results.len(),
-            future,
-            signal: None,
-        };
-        let result = match self.signals.poll(&mut item) {
-            Poll::Ready(result) => Some(result),
-            Poll::Pending => {
-                self.waiting_elsewhere += usize::from(item.signal.is_some());
-                self.suspended.push(item);
-                None
-            }
-        };
-        self.results.push(result);
+/// The items due a poll, and the task to wake when one is added.
+#[derive(Default)]
+struct Woken {
+    items: Mutex<Vec<usize>>,
+    batch: Mutex<Option<Waker>>,
+}
+
+impl Woken {
+    fn items(&self) -> MutexGuard<'_, Vec<usize>> {
+        self.items.lock().expect("woken items poisoned")
     }
-
-    /// Polls items that wait only on a fact round when `select` accepts
-    /// `None`, and the others when it accepts their signal.
-    fn poll_suspended(&mut self, select: impl Fn(Option<&ItemSignal>) -> bool) {
-        let Self {
-            results,
-            suspended,
-            waiting_elsewhere,
-            signals,
-        } = self;
-        suspended.retain_mut(|item| {
-            if !select(item.signal.as_ref()) {
-                return true;
-            }
-            match signals.poll(item) {
-                Poll::Ready(result) => {
-                    results[item.index] = Some(result);
-                    false
-                }
-                Poll::Pending => true,
-            }
-        });
-        *waiting_elsewhere = suspended
-            .iter()
-            .filter(|item| item.signal.is_some())
-            .count();
+    fn take(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.items())
+    }
+    fn set_batch(&self, waker: &Waker) {
+        *self.batch.lock().expect("batch waker poisoned") = Some(waker.clone());
     }
 }
 
-/// Wakes the batch and remembers that this item asked for it.
-struct SignalState {
-    woken: AtomicBool,
-    parent: Arc<Mutex<Option<Waker>>>,
+/// Wakes the batch on behalf of one item.
+struct Signal {
+    index: usize,
+    queued: AtomicBool,
+    woken: Arc<Woken>,
 }
 
-impl Wake for SignalState {
+impl Wake for Signal {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        self.woken.store(true, Ordering::Release);
-        let parent = self.parent.lock().expect("batch waker poisoned").clone();
-        if let Some(parent) = parent {
-            parent.wake();
+        if self.queued.swap(true, Ordering::AcqRel) {
+            return;
         }
-    }
-}
-
-struct ItemSignal {
-    state: Arc<SignalState>,
-    waker: Waker,
-}
-
-impl ItemSignal {
-    fn take_woken(signal: Option<&Self>) -> bool {
-        signal.is_some_and(|signal| signal.state.woken.swap(false, Ordering::AcqRel))
-    }
-
-    /// Whether nothing outside this signal can wake it, now or later.
-    fn is_unused(&self) -> bool {
-        // `state` and `waker` hold one reference each.
-        let unshared = Arc::strong_count(&self.state) == 2;
-        // Pairs with the release in the last clone's drop, so a wake made
-        // through that clone is visible below.
-        fence(Ordering::Acquire);
-        unshared && !self.state.woken.load(Ordering::Acquire)
-    }
-}
-
-/// Creates one signal per item that needs one. Most items finish or wait only
-/// on a fact round without cloning their waker, so they share a spare.
-#[derive(Default)]
-struct Signals {
-    parent: Arc<Mutex<Option<Waker>>>,
-    spare: Option<ItemSignal>,
-}
-
-impl Signals {
-    fn set_parent(&self, waker: &Waker) {
-        *self.parent.lock().expect("batch waker poisoned") = Some(waker.clone());
-    }
-
-    fn poll<R>(&mut self, item: &mut Suspended<'_, R>) -> Poll<R> {
-        let signal = item
-            .signal
-            .take()
-            .or_else(|| self.spare.take())
-            .unwrap_or_else(|| {
-                let state = Arc::new(SignalState {
-                    woken: AtomicBool::new(false),
-                    parent: Arc::clone(&self.parent),
-                });
-                ItemSignal {
-                    waker: Waker::from(Arc::clone(&state)),
-                    state,
-                }
-            });
-        let poll = item
-            .future
-            .as_mut()
-            .poll(&mut Context::from_waker(&signal.waker));
-        if signal.is_unused() {
-            self.spare = Some(signal);
-        } else if poll.is_pending() {
-            item.signal = Some(signal);
+        self.woken.items().push(self.index);
+        let batch = self
+            .woken
+            .batch
+            .lock()
+            .expect("batch waker poisoned")
+            .clone();
+        if let Some(batch) = batch {
+            batch.wake();
         }
-        poll
     }
 }

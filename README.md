@@ -127,7 +127,7 @@ Keep backend diagnostics in logs and internal traces, not in response bodies. `A
 
 ### Request-scoped facts
 
-Backend-loaded data such as relationships belongs in facts, not in `Context`. A policy asks for a fact with `ctx.fact(key).await`, which returns `FactLoadResult::Found`, `Missing` or `Error`. An `EvaluationSession` serves the request: it deduplicates keys, caches results, joins concurrent loads of the same key, and hands unique keys to your `FactSource::load_many` in batches. When a list is evaluated, the items' fact loads are combined, so a policy that loads one fact per item costs one backend query for 100 items rather than 100.
+Backend-loaded data such as relationships belongs in facts, not in `Context`. A policy asks for a fact with `ctx.fact(key).await`, which returns `FactLoadResult::Found`, `Missing` or `Error`. An `EvaluationSession` serves the request: it deduplicates keys, caches results, joins concurrent loads of the same key, and hands unique keys to your `FactSource::load_many` in batches. Built-in policies use this to evaluate a list of 100 items with one backend query rather than 100. [Custom policies](#custom-policies) opt in.
 
 ```mermaid
 flowchart LR
@@ -220,7 +220,15 @@ Predicates combine with AND, including repeated calls on the same axis, so an ex
 
 Implement `Policy` for asynchronous grants, or `VetoPolicy` for asynchronous vetoes. Both support security-rule metadata.
 
-Implementing `evaluate` is enough for list endpoints: the default `evaluate_batch` combines the fact loads of all items. An item that waits on `ctx.fact` is suspended while other items run, so do not hold a lock guard or pooled connection across a fact load. Override `evaluate_batch` only when a policy can decide a whole batch more cheaply than item by item.
+By default, a list is evaluated one item after another, so a policy that loads a fact per item makes one source call per item. To combine those loads, return `true` from `combines_fact_loads`:
+
+```rust,ignore
+fn combines_fact_loads(&self) -> bool {
+    true
+}
+```
+
+Items then run concurrently, and the facts they wait on go to the source in one deduplicated load per key type. This suits a policy that awaits its facts directly. Keep the default if `evaluate` holds a lock or pooled connection across a fact load, races a fact against a timeout or fallback, or sets a task-local that the source reads. Override `evaluate_batch` when a policy can decide a whole batch more cheaply than item by item.
 
 ```rust,ignore
 struct OwnerPolicy;

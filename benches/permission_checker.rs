@@ -544,7 +544,7 @@ impl PolicyDomain for SubjectOnlyDomain {
 
 /// Mirrors the PolicyBuilder shape — dynamic name in `name: String`,
 /// no `evaluate_batch` override, so it falls through to the trait's
-/// per-item default. Makes the comparison with the overridden
+/// serial-loop default. Makes the comparison with the overridden
 /// builder path apples-to-apples (both pay the dynamic-name per-item
 /// allocation cost; only the trace-event count differs).
 struct ManualSubjectOnlyDynamic {
