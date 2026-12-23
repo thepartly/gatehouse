@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Decision records. `PermissionChecker::with_audit_sink` installs an
+  `AuditSink`, which receives a `DecisionRecord` for every item the checker
+  decides: an ID, the time, the checker name, the subject, action, resource and
+  optional context, the outcome, and the full evaluation. The sink's `describe`
+  method chooses what is recorded about the request, so redaction stays with the
+  application. `EvalTrace::decision_id` returns the ID to the caller. Without a
+  sink, results and serialized output are unchanged.
+- `with_security_rule` on `AndPolicy`, `OrPolicy`, `NotPolicy`, `AllOfVeto` and
+  `AnyOfVeto`.
+
+### Changed
+
+- Policies inside a combinator now emit their own `gatehouse::security` event
+  with their own security-rule metadata, which used to be lost. These events
+  carry a new `policy.parent` field naming the combinator. Consumers that count
+  events per decision should filter to events without `policy.parent`. As with
+  any policy event, `event.outcome` is that policy's own result: a policy inside
+  `not()` can report `success` while the combined rule does not grant.
+
 ## [0.6.0] - 2026-10-30
 
 Gatehouse is an in-process authorization library for Rust. You write policies as Rust code, register them on a `PermissionChecker`, and ask whether a subject may perform an action on a resource. There is no policy language, server or sidecar, and Gatehouse does not store your users, roles or relationships: it asks for them per request, through code you provide.

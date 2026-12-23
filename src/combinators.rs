@@ -1,7 +1,9 @@
 use crate::capability::combined;
+#[cfg(feature = "tracing")]
+use crate::checker::{emit_policy_event, Phase};
 use crate::{
     BatchEvalCtx, CombineOp, Decision, EvalCtx, GrantResult, Policy, PolicyBatchItem, PolicyDomain,
-    VetoPolicy, VetoResult,
+    SecurityRuleMetadata, VetoPolicy, VetoResult,
 };
 use async_trait::async_trait;
 use std::{borrow::Cow, sync::Arc};
@@ -31,6 +33,7 @@ pub trait PolicyExt<D: PolicyDomain>: Policy<D> + Sized + 'static {
     fn and<P: Policy<D> + 'static>(self, other: P) -> AndPolicy<D> {
         AndPolicy {
             name: Cow::Borrowed("AndPolicy"),
+            security_rule: SecurityRuleMetadata::default(),
             policies: vec![Arc::new(self), Arc::new(other)],
         }
     }
@@ -38,6 +41,7 @@ pub trait PolicyExt<D: PolicyDomain>: Policy<D> + Sized + 'static {
     fn or<P: Policy<D> + 'static>(self, other: P) -> OrPolicy<D> {
         OrPolicy {
             name: Cow::Borrowed("OrPolicy"),
+            security_rule: SecurityRuleMetadata::default(),
             policies: vec![Arc::new(self), Arc::new(other)],
         }
     }
@@ -55,16 +59,19 @@ impl<D: PolicyDomain, P: Policy<D> + Sized + 'static> PolicyExt<D> for P {}
 /// Requires every child policy to grant.
 pub struct AndPolicy<D: PolicyDomain> {
     name: Cow<'static, str>,
+    security_rule: SecurityRuleMetadata,
     policies: Vec<Arc<dyn Policy<D>>>,
 }
 /// Grants when any child policy grants.
 pub struct OrPolicy<D: PolicyDomain> {
     name: Cow<'static, str>,
+    security_rule: SecurityRuleMetadata,
     policies: Vec<Arc<dyn Policy<D>>>,
 }
 /// Inverts a grant policy, preserving uncertainty.
 pub struct NotPolicy<D: PolicyDomain> {
     name: Cow<'static, str>,
+    security_rule: SecurityRuleMetadata,
     policy: Arc<dyn Policy<D>>,
 }
 
@@ -73,6 +80,7 @@ impl<D: PolicyDomain> NotPolicy<D> {
     pub fn new<P: Policy<D> + 'static>(policy: P) -> Self {
         Self {
             name: Cow::Borrowed("NotPolicy"),
+            security_rule: SecurityRuleMetadata::default(),
             policy: Arc::new(policy),
         }
     }
@@ -95,6 +103,15 @@ macro_rules! named {
             #[must_use]
             pub fn named(mut self, name: impl Into<Cow<'static, str>>) -> Self {
                 self.name = name.into();
+                self
+            }
+
+            /// Sets the security-rule metadata emitted for the combined rule.
+            ///
+            /// Each child still emits its own event with its own metadata.
+            #[must_use]
+            pub fn with_security_rule(mut self, security_rule: SecurityRuleMetadata) -> Self {
+                self.security_rule = security_rule;
                 self
             }
         }
@@ -120,6 +137,7 @@ macro_rules! constructor {
                 } else {
                     Ok(Self {
                         name: Cow::Borrowed(stringify!($name)),
+                        security_rule: SecurityRuleMetadata::default(),
                         policies,
                     })
                 }
@@ -195,6 +213,13 @@ async fn grant_children<D: PolicyDomain>(
                 .collect()
         };
         for (&index, result) in pending.iter().zip(results) {
+            #[cfg(feature = "tracing")]
+            emit_policy_event(
+                || (policy.policy_type(), policy.security_rule()),
+                &result.0,
+                Phase::Grant,
+                Some(&name),
+            );
             children[index].push(result);
         }
         pending.retain(|&index| {
@@ -258,19 +283,36 @@ macro_rules! grant_combinator {
             fn policy_type(&self) -> Cow<'static, str> {
                 self.name.clone()
             }
+            fn security_rule(&self) -> SecurityRuleMetadata {
+                self.security_rule.clone()
+            }
         }
     };
 }
 grant_combinator!(AndPolicy, true);
 grant_combinator!(OrPolicy, false);
 
-fn invert(name: Cow<'static, str>, result: GrantResult) -> GrantResult {
-    let decision = match result.decision() {
-        Decision::Grant => Decision::NotApplicable,
-        Decision::NotApplicable => Decision::Grant,
-        _ => Decision::Indeterminate,
-    };
-    GrantResult(combined(name, CombineOp::Not, vec![result.0], decision))
+impl<D: PolicyDomain> NotPolicy<D> {
+    fn invert(&self, result: GrantResult) -> GrantResult {
+        #[cfg(feature = "tracing")]
+        emit_policy_event(
+            || (self.policy.policy_type(), self.policy.security_rule()),
+            &result.0,
+            Phase::Grant,
+            Some(&self.name),
+        );
+        let decision = match result.decision() {
+            Decision::Grant => Decision::NotApplicable,
+            Decision::NotApplicable => Decision::Grant,
+            _ => Decision::Indeterminate,
+        };
+        GrantResult(combined(
+            self.name.clone(),
+            CombineOp::Not,
+            vec![result.0],
+            decision,
+        ))
+    }
 }
 #[async_trait]
 impl<D: PolicyDomain> Policy<D> for NotPolicy<D> {
@@ -284,7 +326,7 @@ impl<D: PolicyDomain> Policy<D> for NotPolicy<D> {
             self.policy.policy_type(),
         );
         let result = self.policy.evaluate(&inner).await;
-        invert(self.name.clone(), inner.finish(result))
+        self.invert(inner.finish(result))
     }
     async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<GrantResult> {
         let inner = BatchEvalCtx::new(
@@ -311,11 +353,14 @@ impl<D: PolicyDomain> Policy<D> for NotPolicy<D> {
         }
         results
             .into_iter()
-            .map(|result| invert(self.name.clone(), result))
+            .map(|result| self.invert(result))
             .collect()
     }
     fn policy_type(&self) -> Cow<'static, str> {
         self.name.clone()
+    }
+    fn security_rule(&self) -> SecurityRuleMetadata {
+        self.security_rule.clone()
     }
 }
 
@@ -325,6 +370,7 @@ pub trait VetoPolicyExt<D: PolicyDomain>: VetoPolicy<D> + Sized + 'static {
     fn all_of<P: VetoPolicy<D> + 'static>(self, other: P) -> AllOfVeto<D> {
         AllOfVeto {
             name: Cow::Borrowed("AllOfVeto"),
+            security_rule: SecurityRuleMetadata::default(),
             policies: vec![Arc::new(self), Arc::new(other)],
         }
     }
@@ -332,6 +378,7 @@ pub trait VetoPolicyExt<D: PolicyDomain>: VetoPolicy<D> + Sized + 'static {
     fn any_of<P: VetoPolicy<D> + 'static>(self, other: P) -> AnyOfVeto<D> {
         AnyOfVeto {
             name: Cow::Borrowed("AnyOfVeto"),
+            security_rule: SecurityRuleMetadata::default(),
             policies: vec![Arc::new(self), Arc::new(other)],
         }
     }
@@ -344,11 +391,13 @@ impl<D: PolicyDomain, P: VetoPolicy<D> + Sized + 'static> VetoPolicyExt<D> for P
 /// Forbids when all veto children forbid.
 pub struct AllOfVeto<D: PolicyDomain> {
     name: Cow<'static, str>,
+    security_rule: SecurityRuleMetadata,
     policies: Vec<Arc<dyn VetoPolicy<D>>>,
 }
 /// Forbids when any veto child forbids.
 pub struct AnyOfVeto<D: PolicyDomain> {
     name: Cow<'static, str>,
+    security_rule: SecurityRuleMetadata,
     policies: Vec<Arc<dyn VetoPolicy<D>>>,
 }
 constructor!(
@@ -418,6 +467,13 @@ async fn veto_children<D: PolicyDomain>(
                 .collect()
         };
         for (&index, result) in pending.iter().zip(results) {
+            #[cfg(feature = "tracing")]
+            emit_policy_event(
+                || (policy.policy_type(), policy.security_rule()),
+                &result.0,
+                Phase::Veto,
+                Some(&name),
+            );
             children[index].push(result);
         }
         pending.retain(|&index| {
@@ -500,6 +556,9 @@ macro_rules! veto_combinator {
             }
             fn policy_type(&self) -> Cow<'static, str> {
                 self.name.clone()
+            }
+            fn security_rule(&self) -> SecurityRuleMetadata {
+                self.security_rule.clone()
             }
         }
     };

@@ -862,3 +862,105 @@ fn composed_and_delegated_rule_names_and_metadata_reach_security_events() {
         }
     }
 }
+
+#[test]
+fn policies_inside_combinators_emit_their_own_rule_metadata() {
+    use gatehouse::{PolicyExt, SecurityRuleMetadata, VetoPolicyExt};
+
+    struct Rule(&'static str, bool);
+
+    impl Rule {
+        fn metadata(&self) -> SecurityRuleMetadata {
+            SecurityRuleMetadata::new().with_uuid(format!("uuid-{}", self.0))
+        }
+    }
+
+    #[async_trait]
+    impl Policy<Domain> for Rule {
+        async fn evaluate(&self, ctx: &EvalCtx<'_, Domain>) -> GrantResult {
+            if self.1 {
+                ctx.grant("matched")
+            } else {
+                ctx.not_applicable("did not match")
+            }
+        }
+        fn policy_type(&self) -> std::borrow::Cow<'static, str> {
+            self.0.into()
+        }
+        fn security_rule(&self) -> SecurityRuleMetadata {
+            self.metadata()
+        }
+    }
+
+    #[async_trait]
+    impl VetoPolicy<Domain> for Rule {
+        async fn evaluate(&self, ctx: &EvalCtx<'_, Domain>) -> VetoResult {
+            ctx.pass("did not match")
+        }
+        fn policy_type(&self) -> std::borrow::Cow<'static, str> {
+            self.0.into()
+        }
+        fn security_rule(&self) -> SecurityRuleMetadata {
+            self.metadata()
+        }
+    }
+
+    let combined = |name: &str| SecurityRuleMetadata::new().with_uuid(format!("uuid-{name}"));
+    let mut checker = PermissionChecker::new();
+    checker.add_veto(
+        VetoPolicyExt::any_of(Rule("frozen", false), Rule("suspended", false))
+            .named("stop")
+            .with_security_rule(combined("stop")),
+    );
+    let unblocked = PolicyExt::not(Rule("blocked", false))
+        .named("unblocked")
+        .with_security_rule(combined("unblocked"));
+    checker.add_policy(
+        PolicyExt::and(Rule("member", true), unblocked)
+            .named("access")
+            .with_security_rule(combined("access")),
+    );
+
+    let session = EvaluationSession::empty();
+    for batch in [false, true] {
+        let (_, _, events) = capture_async_with_events(|| async {
+            let bound = checker.bind(&session, &Subject, &Action, &Ctx);
+            let resource = Resource { allowed: true };
+            if batch {
+                assert!(bound.evaluate([resource]).await[0].1.is_granted());
+            } else {
+                assert!(bound.check(&resource).await.is_granted());
+            }
+        });
+        let value = |event: &CapturedEvent, field: &str| {
+            event.values.get(field).cloned().unwrap_or_default()
+        };
+        let seen: Vec<_> = events
+            .iter()
+            .filter(|event| event.target == "gatehouse::security")
+            .map(|event| {
+                [
+                    "policy.type",
+                    "security_rule.uuid",
+                    "policy.parent",
+                    "policy.effect",
+                    "event.outcome",
+                ]
+                .map(|field| value(event, field))
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ["frozen", "uuid-frozen", "stop", "deny", "failure"],
+                ["suspended", "uuid-suspended", "stop", "deny", "failure"],
+                ["stop", "uuid-stop", "", "deny", "failure"],
+                ["member", "uuid-member", "access", "allow", "success"],
+                ["blocked", "uuid-blocked", "unblocked", "allow", "failure"],
+                ["unblocked", "uuid-unblocked", "access", "allow", "success"],
+                ["access", "uuid-access", "", "allow", "success"],
+            ],
+            "batch: {batch}"
+        );
+    }
+}

@@ -2,10 +2,11 @@ use crate::capability::combined;
 #[cfg(feature = "tracing")]
 use crate::DEFAULT_SECURITY_RULE_CATEGORY;
 use crate::{
-    AccessError, AccessEvaluation, BatchEvalCtx, CombineOp, Decision, DelegatingPolicy, EvalCtx,
-    EvalTrace, EvaluationSession, FilterError, Hydrator, LookupAuthorizedError,
-    LookupAuthorizedPage, LookupSource, Policy, PolicyBatchItem, PolicyDomain, PolicyEvalResult,
-    SecurityRuleMetadata, VetoPolicy, PERMISSION_CHECKER_POLICY_TYPE,
+    AccessError, AccessEvaluation, AuditFields, AuditSink, BatchEvalCtx, CombineOp, Decision,
+    DecisionRecord, DelegatingPolicy, EvalCtx, EvalTrace, EvaluationSession, FilterError, Hydrator,
+    LookupAuthorizedError, LookupAuthorizedPage, LookupSource, Policy, PolicyBatchItem,
+    PolicyDomain, PolicyEvalResult, SecurityRuleMetadata, VetoPolicy,
+    PERMISSION_CHECKER_POLICY_TYPE,
 };
 use async_trait::async_trait;
 use std::any::Any;
@@ -13,6 +14,7 @@ use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::SystemTime;
 #[cfg(feature = "tracing")]
 use tracing::Instrument;
 
@@ -106,6 +108,7 @@ pub struct PermissionChecker<D: PolicyDomain> {
     vetoes: Vec<Arc<dyn PhasePolicy<D>>>,
     max_batch_size: Option<NonZeroUsize>,
     next_delegate_id: usize,
+    audit_sink: Option<Arc<dyn AuditSink<D>>>,
 }
 impl<D: PolicyDomain> Clone for PermissionChecker<D> {
     fn clone(&self) -> Self {
@@ -115,6 +118,7 @@ impl<D: PolicyDomain> Clone for PermissionChecker<D> {
             vetoes: self.vetoes.clone(),
             max_batch_size: self.max_batch_size,
             next_delegate_id: self.next_delegate_id,
+            audit_sink: self.audit_sink.clone(),
         }
     }
 }
@@ -132,6 +136,7 @@ impl<D: PolicyDomain> PermissionChecker<D> {
             vetoes: Vec::new(),
             max_batch_size: None,
             next_delegate_id: 0,
+            audit_sink: None,
         }
     }
     /// Creates a checker named for telemetry.
@@ -148,6 +153,17 @@ impl<D: PolicyDomain> PermissionChecker<D> {
     /// Limits the number of resources passed to each policy batch.
     pub fn with_max_batch_size(mut self, max_batch_size: NonZeroUsize) -> Self {
         self.max_batch_size = Some(max_batch_size);
+        self
+    }
+    /// Sends a [`crate::DecisionRecord`] for every decision to `sink`,
+    /// replacing any earlier sink. Clones of the checker share it.
+    ///
+    /// Only the checker that was asked records. A checker used through
+    /// [`Self::add_delegate`] contributes to the parent's decision, so its own
+    /// sink is not called.
+    #[must_use]
+    pub fn with_audit_sink(mut self, sink: Arc<dyn AuditSink<D>>) -> Self {
+        self.audit_sink = Some(sink);
         self
     }
     /// Adds a policy that can grant or abstain.
@@ -282,7 +298,12 @@ impl<D: PolicyDomain> PermissionChecker<D> {
                 for (&index, result) in indices.iter().zip(results) {
                     let decision = result.decision();
                     #[cfg(feature = "tracing")]
-                    emit_policy_event(policy.as_ref(), &result, phase);
+                    emit_policy_event(
+                        || (policy.policy_type(), policy.security_rule()),
+                        &result,
+                        phase,
+                        None,
+                    );
                     decisions[index] = phase.reduce(decisions[index], decision);
                     children[index].push(result);
                 }
@@ -330,7 +351,12 @@ impl<D: PolicyDomain> PermissionChecker<D> {
             let result = policy.evaluate(&inner, scope).await;
             let result = inner.finish(result);
             #[cfg(feature = "tracing")]
-            emit_policy_event(policy.as_ref(), &result, phase);
+            emit_policy_event(
+                || (policy.policy_type(), policy.security_rule()),
+                &result,
+                phase,
+                None,
+            );
             decision = phase.reduce(decision, result.decision());
             children.push(result);
             if decision == phase.decisive() {
@@ -396,34 +422,49 @@ impl<D: PolicyDomain> PermissionChecker<D> {
         } else {
             veto
         };
-        let evaluation = evaluation_from_tree(root);
+        let mut evaluation = evaluation_from_tree(root);
         #[cfg(feature = "tracing")]
         {
-            let (outcome, policy_type) = match &evaluation {
-                AccessEvaluation::Granted { policy_type, .. } => {
-                    ("granted", Some(policy_type.as_ref()))
-                }
-                AccessEvaluation::Denied { trace, .. } => (
-                    "denied",
-                    trace
-                        .root()
-                        .and_then(PolicyEvalResult::forbidden_leaf)
-                        .map(|(name, _)| name),
-                ),
-                AccessEvaluation::Indeterminate { trace, .. } => (
-                    "indeterminate",
-                    trace
-                        .root()
-                        .and_then(PolicyEvalResult::indeterminate_leaf)
-                        .map(|(name, _)| name),
-                ),
+            let policy_type = match &evaluation {
+                AccessEvaluation::Granted { policy_type, .. } => Some(policy_type.as_ref()),
+                AccessEvaluation::Denied { trace, .. } => trace
+                    .root()
+                    .and_then(PolicyEvalResult::forbidden_leaf)
+                    .map(|(name, _)| name),
+                AccessEvaluation::Indeterminate { trace, .. } => trace
+                    .root()
+                    .and_then(PolicyEvalResult::indeterminate_leaf)
+                    .map(|(name, _)| name),
             };
-            tracing::Span::current().record("outcome", outcome);
+            tracing::Span::current().record("outcome", evaluation.outcome());
             if let Some(policy_type) = policy_type {
                 tracing::Span::current().record("policy.type", policy_type);
             }
         }
+        if let Some(sink) = &self.audit_sink {
+            let fields = sink.describe(subject, action, resource, context);
+            self.record_decision(sink.as_ref(), SystemTime::now(), &fields, &mut evaluation);
+        }
         evaluation
+    }
+
+    fn record_decision(
+        &self,
+        sink: &dyn AuditSink<D>,
+        time: SystemTime,
+        fields: &AuditFields,
+        evaluation: &mut AccessEvaluation,
+    ) {
+        let decision_id = sink.decision_id();
+        evaluation.set_decision_id(decision_id.clone());
+        sink.record(&DecisionRecord {
+            decision_id: &decision_id,
+            time,
+            checker: self.name(),
+            fields,
+            outcome: evaluation.outcome(),
+            evaluation,
+        });
     }
 
     async fn evaluate_resources<'item>(
@@ -540,7 +581,7 @@ impl<D: PolicyDomain> PermissionChecker<D> {
                 resource: resource_of(item),
             })
             .collect();
-        let evaluations = self
+        let mut evaluations = self
             .evaluate_resources(session, subject, action, context, &items)
             .await;
         #[cfg(feature = "tracing")]
@@ -561,6 +602,13 @@ impl<D: PolicyDomain> PermissionChecker<D> {
             tracing::Span::current().record("indeterminate_count", indeterminate);
             tracing::Span::current()
                 .record("denied_count", evaluations.len() - granted - indeterminate);
+        }
+        if let Some(sink) = &self.audit_sink {
+            let time = SystemTime::now();
+            for (item, evaluation) in items.iter().zip(&mut evaluations) {
+                let fields = sink.describe(subject, action, item.resource, context);
+                self.record_decision(sink.as_ref(), time, &fields, evaluation);
+            }
         }
         resources.into_iter().zip(evaluations).collect()
     }
@@ -1022,14 +1070,20 @@ fn winning_grant(tree: &PolicyEvalResult) -> Option<(Cow<'static, str>, Option<S
         (policy_type, node.reason())
     })
 }
+/// Emits the security event for one evaluated policy. `parent` names the
+/// combinator that evaluated it, if any.
 #[cfg(feature = "tracing")]
-fn emit_policy_event<D: PolicyDomain>(
-    policy: &dyn PhasePolicy<D>,
+pub(crate) fn emit_policy_event(
+    identity: impl FnOnce() -> (Cow<'static, str>, SecurityRuleMetadata),
     result: &PolicyEvalResult,
     phase: Phase,
+    parent: Option<&str>,
 ) {
-    let metadata = policy.security_rule();
-    let policy_type = policy.policy_type();
+    if !tracing::enabled!(target: "gatehouse::security", tracing::Level::TRACE) {
+        return;
+    }
+    let (policy_type, metadata) = identity();
+    let policy_type = policy_type.as_ref();
     let reason = result.reason();
     let event_outcome = match result.decision() {
         Decision::Grant => "success",
@@ -1038,12 +1092,12 @@ fn emit_policy_event<D: PolicyDomain>(
     };
     let effect = phase_effect(phase);
     tracing::trace!(target: "gatehouse::security", {
-        security_rule.name = metadata.name().unwrap_or(policy_type.as_ref()),
+        security_rule.name = metadata.name().unwrap_or(policy_type),
         security_rule.category = metadata.category().unwrap_or(DEFAULT_SECURITY_RULE_CATEGORY),
         security_rule.description = metadata.description(), security_rule.reference = metadata.reference(),
         security_rule.ruleset.name = metadata.ruleset_name().unwrap_or(PERMISSION_CHECKER_POLICY_TYPE),
         security_rule.uuid = metadata.uuid(), security_rule.version = metadata.version(), security_rule.license = metadata.license(),
-        event.outcome = event_outcome, policy.type = policy_type.as_ref(), policy.effect = effect, policy.result.reason = reason.as_deref(),
+        event.outcome = event_outcome, policy.type = policy_type, policy.parent = parent, policy.effect = effect, policy.result.reason = reason.as_deref(),
         }, "Security rule evaluated");
 }
 

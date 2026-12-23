@@ -264,9 +264,35 @@ A decision names the policy that decided. `or` and `any_of` name the first child
 
 ## Audit traces and telemetry
 
+### Decision records
+
+To log who asked for what and why the answer was what it was, install an `AuditSink` on the checker. It receives one `DecisionRecord` for every item the checker decides, through any method, including list filtering:
+
+```rust,ignore
+impl AuditSink<Documents> for AuditLog {
+    fn decision_id(&self) -> String {
+        Uuid::new_v4().to_string()
+    }
+    // Choose how the request is described, and redact here.
+    fn describe(&self, user: &User, action: &Read, document: &Document, _: &()) -> AuditFields {
+        AuditFields::new(user.id.to_string(), "read", document.id.to_string())
+    }
+    fn record(&self, record: &DecisionRecord<'_>) {
+        // With the `serde` feature, a record serializes as one JSON object.
+        self.queue.send(serde_json::to_string(record).unwrap());
+    }
+}
+
+let checker = PermissionChecker::<Documents>::new().with_audit_sink(Arc::new(audit_log));
+```
+
+A record holds the decision ID, time, checker name, your description of the request, the outcome, and the full evaluation. `evaluation.trace().decision_id()` returns the same ID, also from an `AccessError`, so an error response can quote it. The evaluation includes policy reasons and rendered fact keys, so redact those where they are written. Sinks run inline and cannot fail a decision, so hand slow work to a queue.
+
+### Traces and events
+
 Every `AccessEvaluation` carries an `EvalTrace` with the policy tree that was evaluated and the provenance of each fact consulted. Enable the `serde` feature to serialize traces for audit logs.
 
-With the default `tracing` feature, evaluation records spans for single and batch checks, and each evaluated policy emits a `trace!` event on the `gatehouse::security` target. Its fields are `security_rule.*` (name, category, description, reference, ruleset name, uuid, version and license, set through `SecurityRuleMetadata`), `event.outcome` (`success`, `failure` or `unknown` for an outage), `policy.type`, `policy.effect` (`allow` or `deny`) and `policy.result.reason`.
+With the default `tracing` feature, evaluation records spans for single and batch checks, and each evaluated policy, including each one inside a combinator, emits a `trace!` event on the `gatehouse::security` target. Its fields are `security_rule.*` (name, category, description, reference, ruleset name, uuid, version and license, set through `SecurityRuleMetadata`), `event.outcome` (`success`, `failure` or `unknown` for an outage), `policy.type`, `policy.parent` (the combinator that evaluated the policy, if any), `policy.effect` (`allow` or `deny`) and `policy.result.reason`.
 
 Reason strings are emitted verbatim, so keep credentials and personal data out of them. Backend errors wrapped with `FactLoadError::backend` are recorded as a fixed placeholder; use `FactLoadError::backend_with_message` to record a safe description, and read the original error through `source()` for your own logs.
 
@@ -275,7 +301,7 @@ Reason strings are emitted verbatim, so keep credentials and personal data out o
 | Feature | Default | Effect |
 | --- | --- | --- |
 | `tracing` | yes | Spans, security events and contract-violation warnings. |
-| `serde` | no | `Serialize` for audit types such as `AccessEvaluation` and `EvalTrace`. |
+| `serde` | no | `Serialize` for audit types such as `AccessEvaluation`, `EvalTrace` and `DecisionRecord`. |
 
 With `default-features = false`, no telemetry is emitted, but decisions, traces and fact provenance are unchanged. The minimum supported Rust version is 1.82.
 

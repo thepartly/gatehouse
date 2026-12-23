@@ -637,6 +637,22 @@ impl AccessEvaluation {
         }
     }
 
+    pub(crate) fn set_decision_id(&mut self, id: String) {
+        match self {
+            Self::Granted { trace, .. }
+            | Self::Denied { trace, .. }
+            | Self::Indeterminate { trace, .. } => trace.decision_id = Some(id.into()),
+        }
+    }
+
+    pub(crate) fn outcome(&self) -> &'static str {
+        match self {
+            Self::Granted { .. } => "granted",
+            Self::Denied { .. } => "denied",
+            Self::Indeterminate { .. } => "indeterminate",
+        }
+    }
+
     /// Returns the name of the policy that decided a grant.
     ///
     /// This is the deciding policy, not necessarily the registered one: a
@@ -1234,17 +1250,23 @@ impl fmt::Display for AccessEvaluation {
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct EvalTrace {
     root: Option<PolicyEvalResult>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    // `Box<str>` keeps `AccessError` below clippy's `result_large_err` limit.
+    decision_id: Option<Box<str>>,
 }
 
 impl EvalTrace {
     /// Creates an empty trace with no evaluation results.
     pub fn new() -> Self {
-        Self { root: None }
+        Self::default()
     }
 
     /// Creates a trace with the given [`PolicyEvalResult`] as the root node.
     pub fn with_root(result: PolicyEvalResult) -> Self {
-        Self { root: Some(result) }
+        Self {
+            root: Some(result),
+            decision_id: None,
+        }
     }
 
     /// Sets (or replaces) the root node of the evaluation tree.
@@ -1255,6 +1277,15 @@ impl EvalTrace {
     /// Returns a reference to the root [`PolicyEvalResult`], if present.
     pub fn root(&self) -> Option<&PolicyEvalResult> {
         self.root.as_ref()
+    }
+
+    /// Returns the identifier of the [`crate::DecisionRecord`] written for this
+    /// decision, or `None` if the checker has no [`crate::AuditSink`].
+    ///
+    /// Return it with an error response so a support request can be matched to
+    /// its audit record.
+    pub fn decision_id(&self) -> Option<&str> {
+        self.decision_id.as_deref()
     }
 
     /// Returns a formatted, indented representation of the evaluation tree.
