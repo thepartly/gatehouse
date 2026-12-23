@@ -64,6 +64,11 @@ where
         self.cache.get(key).cloned()
     }
 
+    /// Whether `key` already has a cached result.
+    pub(super) fn is_cached(&self, key: &K) -> bool {
+        self.cache.contains_key(key)
+    }
+
     /// Register interest in `key`.
     ///
     /// Returns [`Registration::Cached`] if the value is already cached;

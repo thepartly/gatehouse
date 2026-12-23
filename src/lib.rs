@@ -256,6 +256,7 @@ mod capability;
 mod checker;
 mod combinators;
 mod facts;
+mod gather;
 mod lookup;
 mod metadata;
 mod policies;

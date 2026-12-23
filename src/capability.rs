@@ -1,3 +1,4 @@
+use crate::gather::{BoxFuture, Gather};
 use crate::{
     BatchEvalCtx, CombineOp, Decision, EvalCtx, FactProvenance, PolicyDomain, PolicyEvalResult,
     SecurityRuleMetadata,
@@ -277,21 +278,20 @@ pub trait VetoPolicy<D: PolicyDomain>: Send + Sync {
     /// Evaluates the veto for one resource.
     async fn evaluate(&self, ctx: &EvalCtx<'_, D>) -> VetoResult;
     /// Returns one result per input, in the same order.
+    ///
+    /// The default implementation evaluates each item and combines their fact
+    /// loads. See [`crate::Policy::evaluate_batch`] for what that requires of
+    /// [`Self::evaluate`].
     async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<VetoResult> {
-        let mut results = Vec::with_capacity(ctx.items.len());
-        for item in ctx.items {
-            let inner = EvalCtx::new(
-                ctx.session(),
-                ctx.subject,
-                ctx.action,
-                item.resource,
-                ctx.context,
-                ctx.policy_type.clone(),
-            );
-            let result = self.evaluate(&inner).await;
-            results.push(inner.finish(result));
-        }
-        results
+        let gather = Gather::new();
+        let items = ctx.items.iter().map(|item| {
+            let item_ctx = EvalCtx::for_batch_item(ctx, item.resource, &gather);
+            Box::pin(async move {
+                let result = self.evaluate(&item_ctx).await;
+                item_ctx.finish(result)
+            }) as BoxFuture<'_, VetoResult>
+        });
+        gather.drive(ctx.session(), items).await
     }
     /// Name for audit trees and telemetry.
     fn policy_type(&self) -> Cow<'static, str>;

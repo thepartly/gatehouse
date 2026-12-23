@@ -550,6 +550,20 @@ impl EvaluationSession {
         state.results_from_cache(keys)
     }
 
+    /// Whether [`Self::get_many`] would answer `keys` without a source call.
+    pub(crate) fn all_cached<K: FactKey>(&self, keys: &[K]) -> bool {
+        if self.inner.shared_empty {
+            return true;
+        }
+        let state = self.state::<K>();
+        keys.iter().all(|key| {
+            state.stripes[state.stripe_index(key)]
+                .lock()
+                .expect("fact state stripe mutex should not be poisoned")
+                .is_cached(key)
+        })
+    }
+
     fn state<K>(&self) -> Arc<FactState<K>>
     where
         K: FactKey,

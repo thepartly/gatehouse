@@ -42,7 +42,7 @@ Concurrent loaders sharing one or more sessions against a hot in-RAM source. Pro
 Direct measurement of the optimization that `PolicyBuilder::build` enables (subject/action axes evaluated once per batch instead of once per item). Three shapes on the same input:
 
 - **`builder_overridden / N`** — a `PolicyBuilder`-built policy whose only predicate is `.subjects(...)`. Uses the overridden `evaluate_batch` that broadcasts the subject result.
-- **`manual_dynamic_serial_default / N`** — apples-to-apples comparison: a hand-written `Policy` impl with the same predicate body and the same `Cow::Owned` dynamic name, but no `evaluate_batch` override, so it falls through to the serial-loop default. Isolates the cost of the per-axis shortcut from the cost of dynamic naming.
+- **`manual_dynamic_serial_default / N`** — apples-to-apples comparison: a hand-written `Policy` impl with the same predicate body and the same `Cow::Owned` dynamic name, but no `evaluate_batch` override, so it falls through to the trait's per-item default. Isolates the cost of the per-axis shortcut from the cost of dynamic naming.
 - **`manual_static_serial_default / N`** — the floor: a hand-written `Policy` with a `'static` name. Sets the bar for what's achievable without dynamic-name allocations.
 
 Current (`cargo bench --bench permission_checker -- policy_builder_subject_only_batch --quick`) on a Mac M-series:

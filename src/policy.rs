@@ -1,3 +1,4 @@
+use crate::gather::{BoxFuture, Gather};
 use crate::{
     EvaluationSession, FactKey, FactLoadError, FactLoadResult, FactOutcome, FactProvenance,
     GrantResult, PolicyEvalResult, PolicyResult, SecurityRuleMetadata, VetoResult,
@@ -195,6 +196,9 @@ pub struct EvalCtx<'a, D: PolicyDomain> {
     /// helpers take this uncontended lock even on the fact-free path, while
     /// the empty `Vec` itself performs no heap allocation.
     recorded: Mutex<Vec<FactProvenance>>,
+    /// Set while the default `evaluate_batch` drives this item, so fact loads
+    /// wait for the other items' keys and share one source call.
+    gather: Option<&'a Gather>,
 }
 
 impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
@@ -222,6 +226,35 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
             context,
             policy_type: policy_type.into(),
             recorded: Mutex::new(Vec::new()),
+            gather: None,
+        }
+    }
+
+    /// Creates the context for one item of a default `evaluate_batch`.
+    pub(crate) fn for_batch_item(
+        batch: &'a BatchEvalCtx<'_, D>,
+        resource: &'a D::Resource,
+        gather: &'a Gather,
+    ) -> Self {
+        Self {
+            gather: Some(gather),
+            ..Self::new(
+                batch.session,
+                batch.subject,
+                batch.action,
+                resource,
+                batch.context,
+                batch.policy_type.clone(),
+            )
+        }
+    }
+
+    async fn gather_keys<K: FactKey>(&self, keys: &[K]) {
+        if let Some(gather) = self.gather {
+            // Resolved keys need no source call, so there is nothing to share.
+            if !self.session.all_cached(keys) {
+                gather.request(keys).await;
+            }
         }
     }
 
@@ -248,6 +281,7 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
         K: FactKey,
     {
         let rendered = key.render();
+        self.gather_keys(std::slice::from_ref(&key)).await;
         let result = self.session.get(key).await;
         self.record(FactProvenance::from_load_result(K::NAME, rendered, &result));
         result
@@ -259,6 +293,7 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
     where
         K: FactKey,
     {
+        self.gather_keys(keys).await;
         let results =
             normalize_fact_result_count::<K>(self.session.get_many(keys).await, keys.len());
         let mut recorded = self.recorded.lock().expect("recorded facts poisoned");
@@ -587,25 +622,40 @@ pub trait Policy<D: PolicyDomain>: Send + Sync {
 
     /// Evaluates access for a batch of resources.
     ///
-    /// The default implementation preserves single-item semantics by evaluating
-    /// each item sequentially. Policies with set-oriented backends can override
-    /// this method to reduce round trips while returning one result per input
-    /// item in the same order.
+    /// The default implementation calls [`Self::evaluate`] once per item and
+    /// combines the items' fact loads: when several items wait on
+    /// [`EvalCtx::fact`] or [`EvalCtx::facts`], their keys go to the
+    /// [`crate::FactSource`] in one deduplicated call. A policy that loads one
+    /// fact per item therefore costs one source call for the whole batch.
+    ///
+    /// To do that, an item waiting for a fact is suspended while other items
+    /// run:
+    ///
+    /// - Do not hold a lock guard or pooled connection across
+    ///   [`EvalCtx::fact`]. If the fact source needs the same resource, the
+    ///   suspended items can hold all of it and the batch never completes.
+    /// - Items can overlap in other asynchronous work they do after a fact
+    ///   load. While an item waits on anything other than a fact, no further
+    ///   items are started, so a policy that does its own I/O first still runs
+    ///   it one item at a time.
+    /// - Loads made through [`EvalCtx::session`] are not combined.
+    ///
+    /// [`crate::PermissionChecker::with_max_batch_size`] bounds how many items
+    /// can overlap; a size of one evaluates them strictly in sequence.
+    ///
+    /// Override this method when the policy can decide a whole batch more
+    /// cheaply than item by item. Return one result per input item in the same
+    /// order.
     async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<GrantResult> {
-        let mut results = Vec::with_capacity(ctx.items.len());
-        for item in ctx.items {
-            let item_ctx = EvalCtx::new(
-                ctx.session(),
-                ctx.subject,
-                ctx.action,
-                item.resource,
-                ctx.context,
-                ctx.policy_type.clone(),
-            );
-            let result = self.evaluate(&item_ctx).await;
-            results.push(item_ctx.finish(result));
-        }
-        results
+        let gather = Gather::new();
+        let items = ctx.items.iter().map(|item| {
+            let item_ctx = EvalCtx::for_batch_item(ctx, item.resource, &gather);
+            Box::pin(async move {
+                let result = self.evaluate(&item_ctx).await;
+                item_ctx.finish(result)
+            }) as BoxFuture<'_, GrantResult>
+        });
+        gather.drive(ctx.session(), items).await
     }
 
     /// Policy name for debugging, trace trees, and telemetry fallbacks.

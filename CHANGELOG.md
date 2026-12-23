@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- The default `Policy::evaluate_batch` and `VetoPolicy::evaluate_batch` combine
+  the fact loads of all items. A policy that implements only `evaluate` and
+  loads one fact per item now costs one `FactSource::load_many` call per batch;
+  it used to cost one per item. Decisions, traces and result order are
+  unchanged. Overridden `evaluate_batch` implementations are unaffected.
+
+  Items are now interleaved instead of evaluated strictly one after another.
+  Check custom policies that rely on the default for two things:
+  - An item waiting on `ctx.fact` or `ctx.facts` is suspended while other items
+    run. Do not hold a pooled connection or other limited resource across a fact
+    load: if the fact source needs the same resource, the batch can stall.
+  - Asynchronous work a policy does after a fact load can overlap between items.
+    Work it does before its first fact load still runs one item at a time.
+
+  `PermissionChecker::with_max_batch_size` bounds the overlap, and a size of one
+  restores strictly sequential evaluation.
+
 ## [0.6.0] - 2026-10-30
 
 Gatehouse is an in-process authorization library for Rust. You write policies as Rust code, register them on a `PermissionChecker`, and ask whether a subject may perform an action on a resource. There is no policy language, server or sidecar, and Gatehouse does not store your users, roles or relationships: it asks for them per request, through code you provide.
