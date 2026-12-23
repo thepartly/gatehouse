@@ -16,7 +16,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::SystemTime;
 #[cfg(feature = "tracing")]
-use tracing::Instrument;
+use tracing::{level_filters::LevelFilter, Instrument};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Phase {
@@ -1079,7 +1079,10 @@ pub(crate) fn emit_policy_event(
     phase: Phase,
     parent: Option<&str>,
 ) {
-    if !tracing::enabled!(target: "gatehouse::security", tracing::Level::TRACE) {
+    // Skips building the metadata when no subscriber wants any trace event.
+    // Finer filtering is left to the event below: a subscriber may decide on
+    // its fields, which an `enabled!` probe does not carry.
+    if LevelFilter::current() != LevelFilter::TRACE {
         return;
     }
     let (policy_type, metadata) = identity();

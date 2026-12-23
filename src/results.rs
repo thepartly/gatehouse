@@ -1270,8 +1270,12 @@ impl EvalTrace {
     }
 
     /// Sets (or replaces) the root node of the evaluation tree.
+    ///
+    /// This clears [`Self::decision_id`], which identifies the decision the
+    /// previous tree explained.
     pub fn set_root(&mut self, result: PolicyEvalResult) {
         self.root = Some(result);
+        self.decision_id = None;
     }
 
     /// Returns a reference to the root [`PolicyEvalResult`], if present.

@@ -159,6 +159,19 @@ async fn a_single_check_records_who_what_when_and_why() {
 }
 
 #[tokio::test]
+async fn replacing_the_tree_clears_the_decision_id() {
+    let (checker, _sink) = audited();
+    let session = EvaluationSession::empty();
+    let bound = checker.bind(&session, &USER, &"read", &"");
+    let denied = bound.check(&Document(1)).await;
+    let granted = bound.check(&Document(0)).await;
+    let mut trace = denied.trace().clone();
+    assert!(trace.decision_id().is_some());
+    trace.set_root(granted.trace().root().unwrap().clone());
+    assert_eq!(trace.decision_id(), None);
+}
+
+#[tokio::test]
 async fn errors_carry_the_decision_id() {
     let (checker, sink) = audited();
     let session = EvaluationSession::empty();

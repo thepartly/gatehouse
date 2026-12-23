@@ -293,14 +293,18 @@ grant_combinator!(AndPolicy, true);
 grant_combinator!(OrPolicy, false);
 
 impl<D: PolicyDomain> NotPolicy<D> {
-    fn invert(&self, result: GrantResult) -> GrantResult {
-        #[cfg(feature = "tracing")]
+    #[cfg(feature = "tracing")]
+    fn emit_child(&self, result: &GrantResult) {
         emit_policy_event(
             || (self.policy.policy_type(), self.policy.security_rule()),
             &result.0,
             Phase::Grant,
             Some(&self.name),
         );
+    }
+    fn invert(&self, result: GrantResult) -> GrantResult {
+        #[cfg(feature = "tracing")]
+        self.emit_child(&result);
         let decision = match result.decision() {
             Decision::Grant => Decision::NotApplicable,
             Decision::NotApplicable => Decision::Grant,
@@ -344,10 +348,13 @@ impl<D: PolicyDomain> Policy<D> for NotPolicy<D> {
                 .items
                 .iter()
                 .map(|_| {
-                    GrantResult::indeterminate(
+                    let result = GrantResult::indeterminate(
                         self.policy.policy_type(),
                         "Policy batch result count did not match input count",
-                    )
+                    );
+                    #[cfg(feature = "tracing")]
+                    self.emit_child(&result);
+                    result
                 })
                 .collect();
         }

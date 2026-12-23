@@ -18,8 +18,11 @@
 
 - Policies inside a combinator now emit their own `gatehouse::security` event
   with their own security-rule metadata, which used to be lost. These events
-  carry a new `policy.parent` field naming the combinator. Consumers that count
-  events per decision should filter to events without `policy.parent`. As with
+  carry a new `policy.parent` field naming the combinator. The field is declared
+  on every event but has a value only on these, so a consumer that wants the
+  previous events should keep those where `policy.parent` has no value. One
+  decision can still emit several such events, one per registered policy that
+  ran; count `DecisionRecord`s to count decisions. As with
   any policy event, `event.outcome` is that policy's own result: a policy inside
   `not()` can report `success` while the combined rule does not grant.
 

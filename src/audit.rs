@@ -89,10 +89,15 @@ fn unix_ms<S: serde::Serializer>(time: &SystemTime, serializer: S) -> Result<S::
 /// [`crate::BoundEvaluator`] method then records each item it decides, so a
 /// call site cannot forget to.
 ///
-/// The methods run inline on the task that made the decision. Keep them quick
-/// and hand slow work, such as a database write, to a queue. A sink cannot
-/// change or fail a decision; an application that must not proceed without a
-/// stored record has to enforce that itself.
+/// The methods run inline on the task that made the decision, before the caller
+/// receives it. Keep them quick and hand slow work, such as a database write,
+/// to a queue.
+///
+/// They return nothing that could change a decision, so Gatehouse does not know
+/// whether a record was stored. Report a full or closed queue from the sink,
+/// and enforce it in the application if work must not proceed without a stored
+/// record. A panic in a sink is not caught: it unwinds into the caller, and the
+/// decisions of the whole call are lost.
 ///
 /// ```rust
 /// use gatehouse::*;
