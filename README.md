@@ -127,7 +127,7 @@ Keep backend diagnostics in logs and internal traces, not in response bodies. `A
 
 ### Request-scoped facts
 
-Backend-loaded data such as relationships belongs in facts, not in `Context`. A policy asks for a fact with `ctx.fact(key).await`, which returns `FactLoadResult::Found`, `Missing` or `Error`. An `EvaluationSession` serves the request: it deduplicates keys, caches results, joins concurrent loads of the same key, and hands unique keys to your `FactSource::load_many` in batches, so a list of 100 items costs one backend query rather than 100.
+Backend-loaded data such as relationships belongs in facts, not in `Context`. A policy asks for a fact with `ctx.fact(key).await`, which returns `FactLoadResult::Found`, `Missing` or `Error`. An `EvaluationSession` serves the request: it deduplicates keys, caches results, joins concurrent loads of the same key, and hands unique keys to your `FactSource::load_many` in batches. Built-in policies use this to evaluate a list of 100 items with one backend query rather than 100. [Custom policies](#custom-policies) can do the same by preloading.
 
 ```mermaid
 flowchart LR
@@ -238,6 +238,16 @@ impl Policy<Documents> for OwnerPolicy {
     }
 }
 ```
+
+A list is evaluated one item after another, so a policy that loads a fact per item makes one source call per item. To load them all in one call, preload the same keys that `evaluate` asks for:
+
+```rust,ignore
+async fn preload_facts<'item>(&self, ctx: &BatchEvalCtx<'item, Documents>) {
+    ctx.facts_by(|document| Self::key(ctx.subject, document)).await;
+}
+```
+
+Preloading only fills the session cache, so it affects the number of source calls and `evaluate` still decides every item. Override `evaluate_batch` when a policy can decide a whole batch more cheaply than item by item.
 
 When calling a policy directly rather than through a checker, pass its result through `ctx.finish(result)` to attach recorded facts.
 

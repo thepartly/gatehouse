@@ -277,7 +277,20 @@ pub trait VetoPolicy<D: PolicyDomain>: Send + Sync {
     /// Evaluates the veto for one resource.
     async fn evaluate(&self, ctx: &EvalCtx<'_, D>) -> VetoResult;
     /// Returns one result per input, in the same order.
+    ///
+    /// The default implementation calls [`Self::preload_facts`] and then
+    /// evaluates one item after another.
     async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<VetoResult> {
+        let preload = BatchEvalCtx::new(
+            ctx.session(),
+            ctx.subject,
+            ctx.action,
+            ctx.context,
+            ctx.items,
+            ctx.policy_type.clone(),
+        );
+        // Dropped without `finish`: `evaluate` records the facts it consults.
+        self.preload_facts(&preload).await;
         let mut results = Vec::with_capacity(ctx.items.len());
         for item in ctx.items {
             let inner = EvalCtx::new(
@@ -293,6 +306,10 @@ pub trait VetoPolicy<D: PolicyDomain>: Send + Sync {
         }
         results
     }
+    /// Loads the facts a batch will need, before the default
+    /// [`Self::evaluate_batch`] evaluates its items. Does nothing by default.
+    /// See [`crate::Policy::preload_facts`].
+    async fn preload_facts<'item>(&self, _ctx: &BatchEvalCtx<'item, D>) {}
     /// Name for audit trees and telemetry.
     fn policy_type(&self) -> Cow<'static, str>;
     /// Security-rule metadata.
@@ -309,6 +326,9 @@ macro_rules! forward_veto {
             }
             async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<VetoResult> {
                 (**self).evaluate_batch(ctx).await
+            }
+            async fn preload_facts<'item>(&self, ctx: &BatchEvalCtx<'item, D>) {
+                (**self).preload_facts(ctx).await;
             }
             fn policy_type(&self) -> Cow<'static, str> {
                 (**self).policy_type()

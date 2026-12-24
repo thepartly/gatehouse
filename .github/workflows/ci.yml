@@ -179,6 +179,7 @@ jobs:
           --test tracing_contract
           --test outcome_contract
           --test session_contract
+          --test preload_contract
           --test audit_contract
       - name: Upload mutation test report
         uses: actions/upload-artifact@v7

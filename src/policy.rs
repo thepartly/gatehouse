@@ -587,11 +587,21 @@ pub trait Policy<D: PolicyDomain>: Send + Sync {
 
     /// Evaluates access for a batch of resources.
     ///
-    /// The default implementation preserves single-item semantics by evaluating
-    /// each item sequentially. Policies with set-oriented backends can override
-    /// this method to reduce round trips while returning one result per input
-    /// item in the same order.
+    /// The default implementation calls [`Self::preload_facts`] and then
+    /// evaluates one item after another. Override it when the policy can decide
+    /// a whole batch more cheaply than item by item. Return one result per
+    /// input item in the same order.
     async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<GrantResult> {
+        let preload = BatchEvalCtx::new(
+            ctx.session(),
+            ctx.subject,
+            ctx.action,
+            ctx.context,
+            ctx.items,
+            ctx.policy_type.clone(),
+        );
+        // Dropped without `finish`: `evaluate` records the facts it consults.
+        self.preload_facts(&preload).await;
         let mut results = Vec::with_capacity(ctx.items.len());
         for item in ctx.items {
             let item_ctx = EvalCtx::new(
@@ -607,6 +617,70 @@ pub trait Policy<D: PolicyDomain>: Send + Sync {
         }
         results
     }
+
+    /// Loads the facts a batch will need, before the default
+    /// [`Self::evaluate_batch`] evaluates its items. Does nothing by default.
+    ///
+    /// Without this, a policy that loads a fact per item makes one source call
+    /// per item. Load the same keys as [`Self::evaluate`] here, and the whole
+    /// batch costs one call, split only by [`crate::FactSource::max_batch_size`]:
+    ///
+    /// ```rust
+    /// # use async_trait::async_trait;
+    /// # use gatehouse::*;
+    /// # use std::borrow::Cow;
+    /// # struct Documents;
+    /// # struct Document { id: u64 }
+    /// # impl PolicyDomain for Documents {
+    /// #     type Subject = u64;
+    /// #     type Action = ();
+    /// #     type Resource = Document;
+    /// #     type Context = ();
+    /// # }
+    /// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    /// struct IsEditor { user: u64, document: u64 }
+    ///
+    /// impl FactKey for IsEditor {
+    ///     type Value = bool;
+    ///     const NAME: &'static str = "is_editor";
+    /// }
+    ///
+    /// struct EditorPolicy;
+    ///
+    /// impl EditorPolicy {
+    ///     fn key(user: &u64, document: &Document) -> IsEditor {
+    ///         IsEditor { user: *user, document: document.id }
+    ///     }
+    /// }
+    ///
+    /// #[async_trait]
+    /// impl Policy<Documents> for EditorPolicy {
+    ///     async fn evaluate(&self, ctx: &EvalCtx<'_, Documents>) -> GrantResult {
+    ///         match ctx.fact(Self::key(ctx.subject, ctx.resource)).await {
+    ///             FactLoadResult::Found(true) => ctx.grant("subject is an editor"),
+    ///             _ => ctx.not_applicable("subject is not an editor"),
+    ///         }
+    ///     }
+    ///
+    ///     async fn preload_facts<'item>(&self, ctx: &BatchEvalCtx<'item, Documents>) {
+    ///         ctx.facts_by(|document| Self::key(ctx.subject, document)).await;
+    ///     }
+    ///
+    ///     fn policy_type(&self) -> Cow<'static, str> {
+    ///         Cow::Borrowed("EditorPolicy")
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Preloading only fills the session cache. `evaluate` still decides every
+    /// item, and traces list only the facts it consults, so a key missing here
+    /// costs an extra source call and an unneeded key costs an unneeded load.
+    /// Failed loads are cached like any other, and `evaluate` sees them when it
+    /// asks for the key.
+    ///
+    /// Items are evaluated only after preloading finishes, so a timeout inside
+    /// `evaluate` does not cover it. Not called for single checks.
+    async fn preload_facts<'item>(&self, _ctx: &BatchEvalCtx<'item, D>) {}
 
     /// Policy name for debugging, trace trees, and telemetry fallbacks.
     fn policy_type(&self) -> Cow<'static, str>;
@@ -630,6 +704,10 @@ where
         (**self).evaluate_batch(ctx).await
     }
 
+    async fn preload_facts<'item>(&self, ctx: &BatchEvalCtx<'item, D>) {
+        (**self).preload_facts(ctx).await;
+    }
+
     fn policy_type(&self) -> Cow<'static, str> {
         (**self).policy_type()
     }
@@ -650,6 +728,10 @@ where
 
     async fn evaluate_batch<'item>(&self, ctx: &BatchEvalCtx<'item, D>) -> Vec<GrantResult> {
         (**self).evaluate_batch(ctx).await
+    }
+
+    async fn preload_facts<'item>(&self, ctx: &BatchEvalCtx<'item, D>) {
+        (**self).preload_facts(ctx).await;
     }
 
     fn policy_type(&self) -> Cow<'static, str> {

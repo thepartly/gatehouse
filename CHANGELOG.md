@@ -4,6 +4,10 @@
 
 ### Added
 
+- `Policy::preload_facts` and `VetoPolicy::preload_facts`. The default
+  `evaluate_batch` calls it before evaluating the items one after another. A
+  custom policy can load the batch's facts there in one source call instead of
+  one per item, without overriding `evaluate_batch`. It does nothing by default.
 - Decision records. `PermissionChecker::with_audit_sink` installs an
   `AuditSink`, which receives a `DecisionRecord` for every item the checker
   decides: an ID, the time, the checker name, the subject, action, resource and
