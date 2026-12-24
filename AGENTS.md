@@ -16,7 +16,8 @@ cargo mutants --in-place --in-diff=mutants.diff \
   --file src/results.rs --file src/facts.rs \
   --timeout=60 --build-timeout=300 --all-features \
   -- --lib --test checker_contract --test tracing_contract \
-  --test outcome_contract --test session_contract --test preload_contract
+  --test outcome_contract --test session_contract --test preload_contract \
+  --test audit_contract
 ```
 
 ## CI gates that bite
@@ -32,7 +33,7 @@ One library crate, split across `src/*.rs` and re-exported from `src/lib.rs`. Un
 
 `Policy<D>` returns `GrantResult`; `VetoPolicy<D>` returns `VetoResult`. Both have single and batch evaluation; batches return one result per input in order. The default `evaluate_batch` calls `preload_facts` to fill the session cache, then evaluates items in sequence. `PolicyDomain` names `Subject`/`Action`/`Resource`/`Context`. Bind request inputs once with `checker.bind(...)`. Use `try_filter`, `try_filter_by`, or `try_lookup_page` when an indeterminate item must fail the list operation; the non-fallible variants deliberately omit indeterminate items.
 
-`PolicyEvalResult` is the inspectable audit tree, not a custom policy's return type. Controlled `GrantResult` and `VetoResult` constructors enforce authority boundaries. `AccessEvaluation::{Granted, Denied, Indeterminate}` is the top-level decision; `into_result` preserves denied versus indeterminate in `AccessError`. Context fact-loading helpers record provenance; aggregate nodes retain their own facts. Public enums are `#[non_exhaustive]`. The default-enabled `tracing` feature controls instrumentation independently of returned audit evidence. Reasons and fact details are audit surfaces; exclude secrets.
+`PolicyEvalResult` is the inspectable audit tree, not a custom policy's return type. Controlled `GrantResult` and `VetoResult` constructors enforce authority boundaries. `AccessEvaluation::{Granted, Denied, Indeterminate}` is the top-level decision; `into_result` preserves denied versus indeterminate in `AccessError`. Context fact-loading helpers record provenance; aggregate nodes retain their own facts. Public enums are `#[non_exhaustive]`. The default-enabled `tracing` feature controls instrumentation independently of returned audit evidence. Reasons and fact details are audit surfaces; exclude secrets. `AuditSink` (`src/audit.rs`) receives one `DecisionRecord` per decided item; `describe` supplies the request fields, while policy reasons and fact keys arrive through the evaluation.
 
 ## Load-bearing invariants (read before editing evaluator or capability code)
 
