@@ -251,6 +251,7 @@
 #![warn(missing_docs)]
 #![allow(clippy::type_complexity)]
 
+mod audit;
 mod builder;
 mod capability;
 mod checker;
@@ -263,6 +264,7 @@ mod policy;
 mod results;
 mod session;
 
+pub use audit::{AuditFields, AuditSink, DecisionRecord};
 pub use builder::{BuilderState, Conditional, PolicyBuilder, Unconditional};
 pub use capability::{GrantResult, PolicyResult, VetoPolicy, VetoResult};
 pub use checker::{BoundEvaluator, PermissionChecker};

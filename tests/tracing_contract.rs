@@ -3,7 +3,8 @@
 use async_trait::async_trait;
 use gatehouse::{
     BatchEvalCtx, EvalCtx, EvaluationSession, FactOutcome, FactProvenance, GrantResult,
-    PermissionChecker, Policy, PolicyBuilder, PolicyDomain, VetoPolicy, VetoResult,
+    PermissionChecker, Policy, PolicyBuilder, PolicyDomain, PolicyExt, SecurityRuleMetadata,
+    VetoPolicy, VetoResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -793,7 +794,7 @@ fn passing_veto_and_grant_report_separate_phase_events() {
 
 #[test]
 fn composed_and_delegated_rule_names_and_metadata_reach_security_events() {
-    use gatehouse::{DelegatingPolicy, PolicyExt, SecurityRuleMetadata};
+    use gatehouse::DelegatingPolicy;
     let mut child = PermissionChecker::new();
     child.add_policy(TracePolicy);
     let delegate = DelegatingPolicy::new(
@@ -859,6 +860,188 @@ fn composed_and_delegated_rule_names_and_metadata_reach_security_events() {
             assert_event_value(event, "security_rule.category", "Document access");
             assert_event_value(event, "security_rule.ruleset.name", "Document rules");
             assert_event_value(event, "security_rule.description", "Delegated access check");
+        }
+    }
+}
+
+#[test]
+fn policies_inside_combinators_emit_their_own_rule_metadata() {
+    use gatehouse::VetoPolicyExt;
+
+    struct Rule(&'static str, bool);
+
+    impl Rule {
+        fn metadata(&self) -> SecurityRuleMetadata {
+            SecurityRuleMetadata::new().with_uuid(format!("uuid-{}", self.0))
+        }
+    }
+
+    #[async_trait]
+    impl Policy<Domain> for Rule {
+        async fn evaluate(&self, ctx: &EvalCtx<'_, Domain>) -> GrantResult {
+            if self.1 {
+                ctx.grant("matched")
+            } else {
+                ctx.not_applicable("did not match")
+            }
+        }
+        fn policy_type(&self) -> std::borrow::Cow<'static, str> {
+            self.0.into()
+        }
+        fn security_rule(&self) -> SecurityRuleMetadata {
+            self.metadata()
+        }
+    }
+
+    #[async_trait]
+    impl VetoPolicy<Domain> for Rule {
+        async fn evaluate(&self, ctx: &EvalCtx<'_, Domain>) -> VetoResult {
+            ctx.pass("did not match")
+        }
+        fn policy_type(&self) -> std::borrow::Cow<'static, str> {
+            self.0.into()
+        }
+        fn security_rule(&self) -> SecurityRuleMetadata {
+            self.metadata()
+        }
+    }
+
+    let combined = |name: &str| SecurityRuleMetadata::new().with_uuid(format!("uuid-{name}"));
+    let mut checker = PermissionChecker::new();
+    checker.add_veto(
+        VetoPolicyExt::any_of(Rule("frozen", false), Rule("suspended", false))
+            .named("stop")
+            .with_security_rule(combined("stop")),
+    );
+    let unblocked = PolicyExt::not(Rule("blocked", false))
+        .named("unblocked")
+        .with_security_rule(combined("unblocked"));
+    checker.add_policy(
+        PolicyExt::and(Rule("member", true), unblocked)
+            .named("access")
+            .with_security_rule(combined("access")),
+    );
+
+    let session = EvaluationSession::empty();
+    for batch in [false, true] {
+        let (_, _, events) = capture_async_with_events(|| async {
+            let bound = checker.bind(&session, &Subject, &Action, &Ctx);
+            let resource = Resource { allowed: true };
+            if batch {
+                assert!(bound.evaluate([resource]).await[0].1.is_granted());
+            } else {
+                assert!(bound.check(&resource).await.is_granted());
+            }
+        });
+        let value = |event: &CapturedEvent, field: &str| {
+            event.values.get(field).cloned().unwrap_or_default()
+        };
+        let seen: Vec<_> = events
+            .iter()
+            .filter(|event| event.target == "gatehouse::security")
+            .map(|event| {
+                [
+                    "policy.type",
+                    "security_rule.uuid",
+                    "policy.parent",
+                    "policy.effect",
+                    "event.outcome",
+                ]
+                .map(|field| value(event, field))
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ["frozen", "uuid-frozen", "stop", "deny", "failure"],
+                ["suspended", "uuid-suspended", "stop", "deny", "failure"],
+                ["stop", "uuid-stop", "", "deny", "failure"],
+                ["member", "uuid-member", "access", "allow", "success"],
+                ["blocked", "uuid-blocked", "unblocked", "allow", "failure"],
+                ["unblocked", "uuid-unblocked", "access", "allow", "success"],
+                ["access", "uuid-access", "", "allow", "success"],
+            ],
+            "batch: {batch}"
+        );
+    }
+}
+
+#[test]
+fn a_subscriber_can_filter_security_events_by_kind_and_field() {
+    install_permissive_global();
+    let mut checker = PermissionChecker::new();
+    checker.add_policy(TracePolicy);
+    let session = EvaluationSession::empty();
+    let filters: [fn(&tracing::Metadata<'_>) -> bool; 3] = [
+        |_| true,
+        |metadata| metadata.is_event(),
+        |metadata| metadata.fields().field("policy.type").is_some(),
+    ];
+    for (index, filter) in filters.into_iter().enumerate() {
+        let captured = CapturedTelemetry::default();
+        let subscriber = Registry::default()
+            .with(tracing_subscriber::filter::filter_fn(move |metadata| {
+                metadata.target() == "gatehouse::security" && filter(metadata)
+            }))
+            .with(CaptureLayer {
+                captured: captured.clone(),
+            });
+        tracing::subscriber::with_default(subscriber, || {
+            tokio_test::block_on(async {
+                let bound = checker.bind(&session, &Subject, &Action, &Ctx);
+                let resource = Resource { allowed: true };
+                assert!(bound.check(&resource).await.is_granted());
+                let batch = bound.evaluate([resource.clone(), resource]).await;
+                assert_eq!(batch.len(), 2);
+            })
+        });
+        assert_eq!(captured.event_snapshot().len(), 3, "filter {index}");
+    }
+}
+
+#[test]
+fn a_malformed_batch_inside_not_reports_the_failing_child() {
+    /// Returns this many results for any batch.
+    struct WrongLength(usize);
+
+    #[async_trait]
+    impl Policy<Domain> for WrongLength {
+        async fn evaluate(&self, ctx: &EvalCtx<'_, Domain>) -> GrantResult {
+            ctx.not_applicable("no match")
+        }
+        async fn evaluate_batch<'item>(&self, _: &BatchEvalCtx<'item, Domain>) -> Vec<GrantResult> {
+            vec![result_for(false); self.0]
+        }
+        fn policy_type(&self) -> std::borrow::Cow<'static, str> {
+            "WrongLength".into()
+        }
+        fn security_rule(&self) -> SecurityRuleMetadata {
+            SecurityRuleMetadata::new().with_uuid("uuid-child")
+        }
+    }
+
+    for count in [0, 1, 3] {
+        let mut checker = PermissionChecker::new();
+        checker.add_policy(PolicyExt::not(WrongLength(count)).named("inverted"));
+        let session = EvaluationSession::empty();
+        let resource = Resource { allowed: true };
+        let (evaluations, _, events) = capture_async_with_events(|| async {
+            let bound = checker.bind(&session, &Subject, &Action, &Ctx);
+            bound.evaluate([resource.clone(), resource.clone()]).await
+        });
+        for (_, evaluation) in &evaluations {
+            evaluation.assert_indeterminate();
+        }
+        let children: Vec<_> = events
+            .iter()
+            .filter(|event| event.values.contains_key("policy.parent"))
+            .collect();
+        assert_eq!(children.len(), 2, "{count} results");
+        for child in children {
+            assert_event_value(child, "policy.parent", "inverted");
+            assert_event_value(child, "policy.type", "WrongLength");
+            assert_event_value(child, "security_rule.uuid", "uuid-child");
+            assert_event_value(child, "event.outcome", "unknown");
         }
     }
 }
