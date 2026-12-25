@@ -26,6 +26,25 @@
   any policy event, `event.outcome` is that policy's own result: a policy inside
   `not()` can report `success` while the combined rule does not grant.
 
+### Security
+
+- A policy that consulted an unavailable fact could still end as an ordinary
+  abstention or veto pass, so an outage could let a grant through a veto or
+  through `not()`. Two cases now produce `Indeterminate`:
+  - a result helper such as `ctx.pass` or `ctx.not_applicable` was called more
+    than once after the failure, and the policy returned a later result. Only
+    the first one carried the failure.
+  - the load was dropped before it finished, for example by a timeout around
+    `ctx.fact`. It is now recorded as a cancelled load.
+
+  Policies written this way can return `Indeterminate` during an outage where
+  they used to return a grant or a denial. Racing two `ctx.fact` calls records
+  the one that is dropped, so load alternatives inside a `FactSource`.
+- `EvalTrace::format` and the `Display` output of decisions, errors and fact
+  provenance escape control, line-separator and bidirectional characters, so
+  request data in a reason or fact key cannot forge lines in a text log.
+  Serialized output is unchanged.
+
 ## [0.6.0] - 2026-10-30
 
 Gatehouse is an in-process authorization library for Rust. You write policies as Rust code, register them on a `PermissionChecker`, and ask whether a subject may perform an action on a resource. There is no policy language, server or sidecar, and Gatehouse does not store your users, roles or relationships: it asks for them per request, through code you provide.
