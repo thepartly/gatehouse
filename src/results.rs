@@ -73,6 +73,29 @@ impl fmt::Display for Decision {
     }
 }
 
+/// Displays `text` on one line. Control, line-separator and bidirectional
+/// characters are escaped, so request data inside a reason or fact key cannot
+/// forge or reorder lines of a rendered trace.
+struct SingleLine<'a>(&'a str);
+
+impl fmt::Display for SingleLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unsafe_char = |c: char| {
+            c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        };
+        for part in self.0.split_inclusive(unsafe_char) {
+            match part.char_indices().next_back() {
+                Some((index, last)) if unsafe_char(last) => {
+                    write!(f, "{}{}", &part[..index], last.escape_default())?;
+                }
+                _ => f.write_str(part)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// How a fact load that informed a policy decision resolved.
 ///
 /// This mirrors [`crate::FactLoadResult`] without its value type, so it can be
@@ -203,10 +226,12 @@ impl fmt::Display for FactProvenance {
         write!(
             f,
             "fact {} [{}]: {}",
-            self.fact_name, self.outcome, self.key
+            self.fact_name,
+            self.outcome,
+            SingleLine(&self.key)
         )?;
         if let Some(detail) = &self.detail {
-            write!(f, " ({detail})")?;
+            write!(f, " ({})", SingleLine(detail))?;
         }
         Ok(())
     }
@@ -501,9 +526,9 @@ impl AccessError {
 impl fmt::Display for AccessError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Denied { reason, .. } => write!(f, "access denied: {reason}"),
+            Self::Denied { reason, .. } => write!(f, "access denied: {}", SingleLine(reason)),
             Self::Indeterminate { reason, .. } => {
-                write!(f, "authorization indeterminate: {reason}")
+                write!(f, "authorization indeterminate: {}", SingleLine(reason))
             }
         }
     }
@@ -1204,15 +1229,20 @@ impl fmt::Display for AccessEvaluation {
             } => {
                 // Headline
                 match reason {
-                    Some(r) => write!(f, "[GRANTED] by {} - {}", policy_type, r),
-                    None => write!(f, "[GRANTED] by {}", policy_type),
+                    Some(r) => write!(
+                        f,
+                        "[GRANTED] by {} - {}",
+                        SingleLine(policy_type),
+                        SingleLine(r)
+                    ),
+                    None => write!(f, "[GRANTED] by {}", SingleLine(policy_type)),
                 }
             }
             Self::Denied { reason, trace: _ } => {
-                write!(f, "[Denied] - {}", reason)
+                write!(f, "[Denied] - {}", SingleLine(reason))
             }
             Self::Indeterminate { reason, trace: _ } => {
-                write!(f, "[INDETERMINATE] - {}", reason)
+                write!(f, "[INDETERMINATE] - {}", SingleLine(reason))
             }
         }
     }
@@ -1574,7 +1604,10 @@ impl PolicyEvalResult {
         }
     }
 
-    /// Formats the evaluation tree with indentation for readability
+    /// Formats the evaluation tree with indentation for readability.
+    ///
+    /// Control characters in names, reasons and facts are escaped, so each
+    /// node and fact stays on its own line.
     pub fn format(&self, indent: usize) -> String {
         let indent_str = " ".repeat(indent);
 
@@ -1586,8 +1619,13 @@ impl PolicyEvalResult {
             } => {
                 let reason_text = reason
                     .as_ref()
-                    .map_or("".to_string(), |r| format!(": {}", r));
-                let headline = format!("{}✔ {} GRANTED{}", indent_str, policy_type, reason_text);
+                    .map_or("".to_string(), |r| format!(": {}", SingleLine(r)));
+                let headline = format!(
+                    "{}✔ {} GRANTED{}",
+                    indent_str,
+                    SingleLine(policy_type),
+                    reason_text
+                );
                 Self::append_provenance(headline, &indent_str, provenance)
             }
             Self::NotApplicable {
@@ -1595,8 +1633,12 @@ impl PolicyEvalResult {
                 reason,
                 provenance,
             } => {
-                let headline =
-                    format!("{}✘ {} NOT_APPLICABLE: {}", indent_str, policy_type, reason);
+                let headline = format!(
+                    "{}✘ {} NOT_APPLICABLE: {}",
+                    indent_str,
+                    SingleLine(policy_type),
+                    SingleLine(reason)
+                );
                 Self::append_provenance(headline, &indent_str, provenance)
             }
             Self::Forbidden {
@@ -1604,7 +1646,12 @@ impl PolicyEvalResult {
                 reason,
                 provenance,
             } => {
-                let headline = format!("{}⛔ {} FORBIDDEN: {}", indent_str, policy_type, reason);
+                let headline = format!(
+                    "{}⛔ {} FORBIDDEN: {}",
+                    indent_str,
+                    SingleLine(policy_type),
+                    SingleLine(reason)
+                );
                 Self::append_provenance(headline, &indent_str, provenance)
             }
             Self::Indeterminate {
@@ -1612,7 +1659,12 @@ impl PolicyEvalResult {
                 reason,
                 provenance,
             } => {
-                let headline = format!("{}⚠ {} INDETERMINATE: {}", indent_str, policy_type, reason);
+                let headline = format!(
+                    "{}⚠ {} INDETERMINATE: {}",
+                    indent_str,
+                    SingleLine(policy_type),
+                    SingleLine(reason)
+                );
                 Self::append_provenance(headline, &indent_str, provenance)
             }
             Self::Combined {
@@ -1630,7 +1682,10 @@ impl PolicyEvalResult {
                 };
                 let mut result = format!(
                     "{}{} {} ({})",
-                    indent_str, decision_char, policy_type, operation
+                    indent_str,
+                    decision_char,
+                    SingleLine(policy_type),
+                    operation
                 );
 
                 result = Self::append_provenance(result, &indent_str, provenance);

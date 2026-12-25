@@ -4,7 +4,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Names the four Rust types that make up one authorization domain.
 ///
@@ -132,8 +133,99 @@ pub(crate) fn attach_recorded(
     }
 }
 
-fn provenance_for<K: FactKey>(key: &K, result: &FactLoadResult<K::Value>) -> FactProvenance {
-    FactProvenance::from_load_result(K::NAME, key.render(), result)
+/// Facts consulted through one item's context.
+#[derive(Default)]
+struct RecordedFacts {
+    /// Facts not yet attached to a result.
+    unattached: Vec<FactProvenance>,
+    /// Failed facts a result helper already attached. That result may be
+    /// discarded, so later results from the same context still need them.
+    attached_failures: Vec<FactProvenance>,
+}
+
+impl RecordedFacts {
+    fn push(&mut self, fact: FactProvenance) {
+        self.unattached.push(fact);
+    }
+
+    /// Facts for the next helper-built result: everything new, plus every
+    /// failure seen so far.
+    fn take(&mut self) -> Vec<FactProvenance> {
+        let unattached = std::mem::take(&mut self.unattached);
+        let mut facts = self.attached_failures.clone();
+        self.attached_failures.extend(
+            unattached
+                .iter()
+                .filter(|fact| fact.outcome == FactOutcome::Error)
+                .cloned(),
+        );
+        facts.extend(unattached);
+        facts
+    }
+
+    /// Facts the policy's final `result` does not carry yet.
+    fn into_missing_from(self, result: &PolicyEvalResult) -> Vec<FactProvenance> {
+        let mut facts: Vec<_> = self
+            .attached_failures
+            .into_iter()
+            .filter(|fact| !tree_contains_fact(result, fact))
+            .collect();
+        facts.extend(self.unattached);
+        facts
+    }
+}
+
+fn tree_contains_fact(node: &PolicyEvalResult, fact: &FactProvenance) -> bool {
+    node.provenance().contains(fact)
+        || matches!(node, PolicyEvalResult::Combined { children, .. }
+            if children.iter().any(|child| tree_contains_fact(child, fact)))
+}
+
+/// Locks recorded facts. A panic elsewhere cannot leave them half-written, and
+/// this runs in `Drop`, where a second panic would abort the process.
+fn lock_recorded<T>(recorded: &Mutex<T>) -> MutexGuard<'_, T> {
+    recorded.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Records a load as cancelled if its future is dropped before it completes,
+/// for example by a timeout around [`EvalCtx::fact`].
+struct PendingLoad<K: FactKey, F: Fn(usize, FactProvenance)> {
+    rendered_keys: Vec<String>,
+    record: F,
+    _key: PhantomData<fn() -> K>,
+}
+
+impl<K: FactKey, F: Fn(usize, FactProvenance)> PendingLoad<K, F> {
+    fn new(rendered_keys: Vec<String>, record: F) -> Self {
+        Self {
+            rendered_keys,
+            record,
+            _key: PhantomData,
+        }
+    }
+
+    fn complete(mut self, results: &[FactLoadResult<K::Value>]) {
+        let keys = std::mem::take(&mut self.rendered_keys);
+        for (index, (key, result)) in keys.into_iter().zip(results).enumerate() {
+            (self.record)(
+                index,
+                FactProvenance::from_load_result(K::NAME, key, result),
+            );
+        }
+    }
+}
+
+impl<K: FactKey, F: Fn(usize, FactProvenance)> Drop for PendingLoad<K, F> {
+    fn drop(&mut self) {
+        let cancelled: FactLoadResult<K::Value> =
+            FactLoadResult::Error(FactLoadError::LoaderCancelled { fact_name: K::NAME });
+        for (index, key) in self.rendered_keys.drain(..).enumerate() {
+            (self.record)(
+                index,
+                FactProvenance::from_load_result(K::NAME, key, &cancelled),
+            );
+        }
+    }
 }
 
 /// Keeps the context's fail-closed recording contract even if a future or
@@ -189,12 +281,11 @@ pub struct EvalCtx<'a, D: PolicyDomain> {
     /// before dispatch and used by [`Self::grant`],
     /// [`Self::not_applicable`], and [`Self::forbid`].
     pub policy_type: Cow<'static, str>,
-    /// Facts consulted through this context and not yet attached to a
-    /// result. A `std::sync::Mutex` (never held across an `await`) keeps the
+    /// Facts consulted through this context. A `std::sync::Mutex` (never held across an `await`) keeps the
     /// context `Sync` for `&self` use inside async policy bodies. Result
     /// helpers take this uncontended lock even on the fact-free path, while
     /// the empty `Vec` itself performs no heap allocation.
-    recorded: Mutex<Vec<FactProvenance>>,
+    recorded: Mutex<RecordedFacts>,
 }
 
 impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
@@ -221,7 +312,7 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
             resource,
             context,
             policy_type: policy_type.into(),
-            recorded: Mutex::new(Vec::new()),
+            recorded: Mutex::new(RecordedFacts::default()),
         }
     }
 
@@ -242,29 +333,32 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
     ///
     /// The recorded entry is attached to the result built by this context's
     /// result helpers (or merged by [`Self::finish`] when the policy builds
-    /// its result by hand).
+    /// its result by hand). If the returned future is dropped before the load
+    /// completes, for example by a timeout, the fact is recorded as a cancelled
+    /// load, so an abstention or veto pass still becomes indeterminate.
     pub async fn fact<K>(&self, key: K) -> FactLoadResult<K::Value>
     where
         K: FactKey,
     {
-        let rendered = key.render();
+        let pending = PendingLoad::<K, _>::new(vec![key.render()], |_, fact| self.record(fact));
         let result = self.session.get(key).await;
-        self.record(FactProvenance::from_load_result(K::NAME, rendered, &result));
+        pending.complete(std::slice::from_ref(&result));
         result
     }
 
     /// Loads many facts through the session and records one provenance entry
-    /// per key, in input order.
+    /// per key, in input order. A dropped load is recorded as in [`Self::fact`].
     pub async fn facts<K>(&self, keys: &[K]) -> Vec<FactLoadResult<K::Value>>
     where
         K: FactKey,
     {
+        let pending =
+            PendingLoad::<K, _>::new(keys.iter().map(FactKey::render).collect(), |_, fact| {
+                self.record(fact)
+            });
         let results =
             normalize_fact_result_count::<K>(self.session.get_many(keys).await, keys.len());
-        let mut recorded = self.recorded.lock().expect("recorded facts poisoned");
-        for (key, result) in keys.iter().zip(&results) {
-            recorded.push(provenance_for(key, result));
-        }
+        pending.complete(&results);
         results
     }
 
@@ -274,14 +368,11 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
     /// example through a caller-owned loader) that should still appear on
     /// the policy's result.
     pub fn record(&self, provenance: FactProvenance) {
-        self.recorded
-            .lock()
-            .expect("recorded facts poisoned")
-            .push(provenance);
+        lock_recorded(&self.recorded).push(provenance);
     }
 
     fn take_recorded(&self) -> Vec<FactProvenance> {
-        std::mem::take(&mut *self.recorded.lock().expect("recorded facts poisoned"))
+        lock_recorded(&self.recorded).take()
     }
 
     /// Merges any facts recorded on this context but not yet attached into
@@ -292,16 +383,21 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
     /// [`Self::fact`] and then builds a [`GrantResult`] or [`VetoResult`] directly still
     /// produces full provenance — and a hand-built `NotApplicable` after a
     /// recorded load failure is upgraded to `Indeterminate` (see
-    /// [`Self::not_applicable`]). Call it yourself when driving
+    /// [`Self::not_applicable`]). The upgrade also applies when the failure was
+    /// attached to an earlier helper result that `result` does not include. Call it yourself when driving
     /// [`Policy::evaluate`] directly. Aggregate nodes retain their own facts
     /// and follow the same decision rules as leaves.
     #[inline]
     pub fn finish<R: PolicyResult>(self, result: R) -> R {
-        let recorded = self.recorded.into_inner().expect("recorded facts poisoned");
-        if recorded.is_empty() {
+        let recorded = self
+            .recorded
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let missing = recorded.into_missing_from(result.tree());
+        if missing.is_empty() {
             return result;
         }
-        result.attach_recorded(recorded)
+        result.attach_recorded(missing)
     }
 
     /// Builds a granted result tagged with `ctx.policy_type`, attaching all
@@ -321,7 +417,8 @@ impl<'a, D: PolicyDomain> EvalCtx<'a, D> {
     /// [`PolicyEvalResult::Indeterminate`]**: the policy consulted an input
     /// that was unavailable, so it cannot claim an ordinary non-match. This
     /// closes the silent gap where `ctx.not_applicable(...)` after a failed
-    /// load looked identical to a genuine non-match. Use
+    /// load looked identical to a genuine non-match. It applies to every result
+    /// this context builds after the failure, not only the first. Use
     /// [`Self::session`] to load without recording when this behavior is
     /// truly not wanted.
     pub fn not_applicable(&self, reason: impl Into<String>) -> GrantResult {
@@ -509,7 +606,8 @@ impl<'a, D: PolicyDomain> BatchEvalCtx<'a, D> {
 
     /// Builds one fact key per item, loads them through the session in a
     /// single deduplicated call, records provenance against the originating
-    /// item, and returns results aligned with [`Self::items`].
+    /// item, and returns results aligned with [`Self::items`]. A dropped load is
+    /// recorded as in [`EvalCtx::fact`].
     pub async fn facts_by<K, F>(&self, key_of: F) -> Vec<FactLoadResult<K::Value>>
     where
         K: FactKey,
@@ -520,12 +618,13 @@ impl<'a, D: PolicyDomain> BatchEvalCtx<'a, D> {
             .iter()
             .map(|item| key_of(item.resource))
             .collect::<Vec<_>>();
+        let pending =
+            PendingLoad::<K, _>::new(keys.iter().map(FactKey::render).collect(), |index, fact| {
+                self.recorded_slots()[index].push(fact);
+            });
         let results =
             normalize_fact_result_count::<K>(self.session.get_many(&keys).await, keys.len());
-        let mut recorded = self.recorded_slots();
-        for (index, (key, result)) in keys.iter().zip(&results).enumerate() {
-            recorded[index].push(provenance_for(key, result));
-        }
+        pending.complete(&results);
         results
     }
 
@@ -535,18 +634,18 @@ impl<'a, D: PolicyDomain> BatchEvalCtx<'a, D> {
     where
         K: FactKey,
     {
-        let rendered = key.render();
+        let pending = PendingLoad::<K, _>::new(vec![key.render()], |_, fact| {
+            for slot in self.recorded_slots().iter_mut() {
+                slot.push(fact.clone());
+            }
+        });
         let result = self.session.get(key).await;
-        let provenance = FactProvenance::from_load_result(K::NAME, rendered, &result);
-        let mut recorded = self.recorded_slots();
-        for slot in recorded.iter_mut() {
-            slot.push(provenance.clone());
-        }
+        pending.complete(std::slice::from_ref(&result));
         result
     }
 
     fn recorded_slots(&self) -> std::sync::MutexGuard<'_, Vec<Vec<FactProvenance>>> {
-        let mut recorded = self.recorded.lock().expect("recorded facts poisoned");
+        let mut recorded = lock_recorded(&self.recorded);
         if recorded.is_empty() {
             recorded.resize_with(self.items.len(), Vec::new);
         }
@@ -562,7 +661,10 @@ impl<'a, D: PolicyDomain> BatchEvalCtx<'a, D> {
     /// returned unchanged (the caller's wrong-length handling applies).
     #[inline]
     pub fn finish<R: PolicyResult>(self, results: Vec<R>) -> Vec<R> {
-        let recorded = self.recorded.into_inner().expect("recorded facts poisoned");
+        let recorded = self
+            .recorded
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
         if recorded.is_empty() || results.len() != recorded.len() {
             return results;
         }

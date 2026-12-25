@@ -39,10 +39,27 @@ pub struct GrantResult(pub(crate) PolicyEvalResult);
 pub struct VetoResult(pub(crate) PolicyEvalResult);
 
 mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::GrantResult {}
-    impl Sealed for super::VetoResult {}
-    impl Sealed for crate::PolicyEvalResult {}
+    use crate::PolicyEvalResult;
+
+    pub trait Sealed {
+        /// Borrows the audit tree. Reachable only inside this crate.
+        fn tree(&self) -> &PolicyEvalResult;
+    }
+    impl Sealed for super::GrantResult {
+        fn tree(&self) -> &PolicyEvalResult {
+            &self.0
+        }
+    }
+    impl Sealed for super::VetoResult {
+        fn tree(&self) -> &PolicyEvalResult {
+            &self.0
+        }
+    }
+    impl Sealed for PolicyEvalResult {
+        fn tree(&self) -> &PolicyEvalResult {
+            self
+        }
+    }
 }
 
 /// Results accepted by recording contexts. Implementations are sealed.
