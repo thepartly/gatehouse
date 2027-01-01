@@ -30,7 +30,7 @@ Create a binary crate with `cargo new gatehouse-quickstart`, then add these depe
 
 ```toml
 [dependencies]
-gatehouse = "=0.6.0"
+gatehouse = "=0.6.1"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
