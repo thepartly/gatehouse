@@ -7,5 +7,5 @@ publish = false
 [workspace]
 
 [dependencies]
-gatehouse = { version = "=0.6.0", path = "../../.." }
+gatehouse = { version = "=0.6.1", path = "../../.." }
 tokio = { version = "1", features = ["macros", "rt"] }

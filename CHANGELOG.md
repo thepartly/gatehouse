@@ -1,6 +1,29 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.1] - 2027-01-01
+
+0.6.1 fixes two cases where a failing or slow fact backend could let a grant through a custom policy. Upgrade if you write your own `VetoPolicy`, or use a custom `Policy` under `not()`. No API changes are needed, but the quick start pins an exact version, so a manifest copied from it needs `=0.6.0` changed to `=0.6.1`.
+
+If you cannot upgrade yet, return the first result you build after loading a fact, and return `ctx.veto_indeterminate(...)` when a load times out.
+
+### Security
+
+- A policy that consulted an unavailable fact could still end as an ordinary
+  abstention or veto pass, so an outage could let a grant through a veto or
+  through `not()`. Two cases now produce `Indeterminate`:
+  - a result helper such as `ctx.pass` or `ctx.not_applicable` was called more
+    than once after the failure, and the policy returned a later result. Only
+    the first one carried the failure.
+  - the load was dropped before it finished, for example by a timeout around
+    `ctx.fact`. It is now recorded as a cancelled load.
+
+  Policies written this way can return `Indeterminate` during an outage where
+  they used to return a grant or a denial. Racing two `ctx.fact` calls records
+  the one that is dropped, so load alternatives inside a `FactSource`.
+- `EvalTrace::format` and the `Display` output of decisions, errors and fact
+  provenance escape control, line-separator and bidirectional characters, so
+  request data in a reason or fact key cannot forge lines in a text log.
+  Serialized output is unchanged.
 
 ### Added
 
@@ -25,25 +48,6 @@
   ran; count `DecisionRecord`s to count decisions. As with
   any policy event, `event.outcome` is that policy's own result: a policy inside
   `not()` can report `success` while the combined rule does not grant.
-
-### Security
-
-- A policy that consulted an unavailable fact could still end as an ordinary
-  abstention or veto pass, so an outage could let a grant through a veto or
-  through `not()`. Two cases now produce `Indeterminate`:
-  - a result helper such as `ctx.pass` or `ctx.not_applicable` was called more
-    than once after the failure, and the policy returned a later result. Only
-    the first one carried the failure.
-  - the load was dropped before it finished, for example by a timeout around
-    `ctx.fact`. It is now recorded as a cancelled load.
-
-  Policies written this way can return `Indeterminate` during an outage where
-  they used to return a grant or a denial. Racing two `ctx.fact` calls records
-  the one that is dropped, so load alternatives inside a `FactSource`.
-- `EvalTrace::format` and the `Display` output of decisions, errors and fact
-  provenance escape control, line-separator and bidirectional characters, so
-  request data in a reason or fact key cannot forge lines in a text log.
-  Serialized output is unchanged.
 
 ## [0.6.0] - 2026-10-30
 
